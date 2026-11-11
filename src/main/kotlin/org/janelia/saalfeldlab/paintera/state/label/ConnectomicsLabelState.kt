@@ -3,6 +3,7 @@ package org.janelia.saalfeldlab.paintera.state.label
 import bdv.cache.SharedQueue
 import bdv.viewer.Interpolation
 import com.google.gson.*
+import gnu.trove.set.TLongSet
 import gnu.trove.set.hash.TLongHashSet
 import javafx.beans.InvalidationListener
 import javafx.beans.binding.ObjectBinding
@@ -18,6 +19,8 @@ import javafx.scene.input.KeyEvent.KEY_PRESSED
 import javafx.scene.layout.HBox
 import javafx.scene.layout.VBox
 import javafx.scene.paint.Color
+import javafx.util.Subscription
+import net.imglib2.util.Intervals
 import javafx.scene.shape.Rectangle
 import net.imglib2.Interval
 import net.imglib2.RealInterval
@@ -33,6 +36,8 @@ import net.imglib2.type.numeric.RealType
 import org.apache.commons.lang.builder.HashCodeBuilder
 import org.janelia.saalfeldlab.fx.TitledPanes
 import org.janelia.saalfeldlab.fx.actions.ActionSet
+import org.janelia.saalfeldlab.fx.actions.painteraActionSet
+import org.janelia.saalfeldlab.paintera.control.actions.MenuActionType
 import org.janelia.saalfeldlab.fx.extensions.createNonNullValueBinding
 import org.janelia.saalfeldlab.fx.extensions.createObservableBinding
 import org.janelia.saalfeldlab.fx.extensions.nonnull
@@ -47,6 +52,7 @@ import org.janelia.saalfeldlab.paintera.PainteraBaseView
 import org.janelia.saalfeldlab.paintera.composition.ARGBCompositeAlphaYCbCr
 import org.janelia.saalfeldlab.paintera.composition.Composite
 import org.janelia.saalfeldlab.paintera.config.input.KeyAndMouseBindings
+import org.janelia.saalfeldlab.paintera.control.actions.navigation.GoToLabel
 import org.janelia.saalfeldlab.paintera.control.assignment.FragmentSegmentAssignmentState
 import org.janelia.saalfeldlab.paintera.control.lock.LockedSegmentsOnlyLocal
 import org.janelia.saalfeldlab.paintera.control.modes.ControlMode
@@ -57,6 +63,10 @@ import org.janelia.saalfeldlab.paintera.control.selection.SelectedIds
 import org.janelia.saalfeldlab.paintera.control.selection.SelectedSegments
 import org.janelia.saalfeldlab.paintera.data.DataSource
 import org.janelia.saalfeldlab.paintera.data.PredicateDataSource
+import org.janelia.saalfeldlab.paintera.control.paint.LabelMaskConfig
+import org.janelia.saalfeldlab.paintera.control.paint.LabelMaskModel
+import org.janelia.saalfeldlab.paintera.data.mask.AcceptLabelMasks
+import org.janelia.saalfeldlab.paintera.data.mask.AcceptLabelMasks.rejectLockedLabels
 import org.janelia.saalfeldlab.paintera.data.mask.MaskedSource
 import org.janelia.saalfeldlab.paintera.meshes.ManagedMeshSettings
 import org.janelia.saalfeldlab.paintera.meshes.MeshWorkerPriority
@@ -66,6 +76,12 @@ import org.janelia.saalfeldlab.paintera.paintera
 import org.janelia.saalfeldlab.paintera.serialization.GsonExtensions
 import org.janelia.saalfeldlab.paintera.serialization.GsonExtensions.get
 import org.janelia.saalfeldlab.paintera.serialization.PainteraSerialization
+import org.janelia.saalfeldlab.paintera.serialization.addAxes
+import org.janelia.saalfeldlab.paintera.serialization.addSlicePositions
+import org.janelia.saalfeldlab.paintera.serialization.addVirtualCrop
+import org.janelia.saalfeldlab.paintera.serialization.restoreAxes
+import org.janelia.saalfeldlab.paintera.serialization.restoreSlicePositions
+import org.janelia.saalfeldlab.paintera.serialization.restoreVirtualCrop
 import org.janelia.saalfeldlab.paintera.serialization.SerializationHelpers.fromClassInfo
 import org.janelia.saalfeldlab.paintera.serialization.SerializationHelpers.withClassInfo
 import org.janelia.saalfeldlab.paintera.serialization.StatefulSerializer
@@ -103,11 +119,34 @@ class ConnectomicsLabelState<D : IntegerType<D>, T>(
 
 	val fragmentSegmentAssignment = backend.fragmentSegmentAssignment
 
-	val lockedSegments = LockedSegmentsOnlyLocal({})
+	private val labelMaskConfig = LabelMaskConfig()
+
+	val lockedSegments = LockedSegmentsOnlyLocal({}).also { locked ->
+		@Suppress("UNCHECKED_CAST")
+		(source as? MaskedSource<D, T>)?.let { maskedSource ->
+			val isLocked = LongPredicate { fragment -> locked.isLocked(fragmentSegmentAssignment.getSegment(fragment)) }
+			val hasLockedLabels = { locked.lockedSegmentsCopy().isNotEmpty() }
+
+            /* this stops masked values from being applied to the canvas*/
+			maskedSource.setAcceptOverSourceMask { level ->
+				val rejectLockedIDs = rejectLockedLabels(isLocked).takeIf { !labelMaskModel.paintOverLockedLabelsProperty.get() && hasLockedLabels() }
+				val segmentMask = labelMaskModel.segmentMask()
+				val acceptPredicates = listOfNotNull(rejectLockedIDs, segmentMask)
+				val canvas = maskedSource.getReadOnlyDataCanvas(0, level)
+				val background = maskedSource.getReadOnlyDataBackground(0, level)
+				AcceptLabelMasks.compose(canvas, background, acceptPredicates)
+			}
+
+			/* this stops a given label from being painted, based on some predicate */
+			maskedSource.setAcceptPaintLabelFilter { rejectLockedLabels(isLocked).takeIf { hasLockedLabels() } }
+		}
+	}
 
 	val selectedIds = SelectedIds()
 
 	val selectedSegments = SelectedSegments(selectedIds, fragmentSegmentAssignment)
+
+	internal val labelMaskModel = LabelMaskModel(labelMaskConfig, selectedSegments)
 
 	private val fragmentsInSelectedSegments = selectedSegments.createObservableBinding { FragmentsInSelectedSegments(selectedSegments) }
 
@@ -121,6 +160,7 @@ class ConnectomicsLabelState<D : IntegerType<D>, T>(
 
 	internal var skipCommit = false
 
+	private var sliceMeshRefresh: Subscription? = null
 
 	override fun converter(): HighlightingStreamConverter<T> = converter
 	val meshManager = MeshManagerWithAssignmentForSegments.fromBlockLookup(
@@ -147,7 +187,7 @@ class ConnectomicsLabelState<D : IntegerType<D>, T>(
 		it.activateCurrent()
 	}
 
-	private val mergeDetachHandler = LabelSourceStateMergeDetachHandler(source, selectedIds, fragmentSegmentAssignment, idService)
+	private val mergeDetachHandler = LabelSourceStateMergeDetachHandler(source, selectedIds, fragmentSegmentAssignment, idService, lockedSegments)
 
 	private val commitHandler = CommitHandler(this, this::fragmentSegmentAssignment)
 
@@ -156,6 +196,8 @@ class ConnectomicsLabelState<D : IntegerType<D>, T>(
 	private val showOnlySelectedInStreamToggle = ShowOnlySelectedInStreamToggle(stream)
 
 	internal fun refreshMeshes() = meshManager.refreshMeshes()
+
+	internal fun refreshMeshes(fragments: TLongSet) = meshManager.refreshMeshes(fragments)
 
 	// ARGB composite
 	private val _composite: ObjectProperty<Composite<ARGBType, ARGBType>> = SimpleObjectProperty(
@@ -214,12 +256,17 @@ class ConnectomicsLabelState<D : IntegerType<D>, T>(
 					paintera.baseView.orthogonalViews().requestRepaint()
 				}
 			}
+			KEY_PRESSED(CYCLE_LOCKED_SEGMENTS_STYLE) {
+				onAction { converter.hideLockedSegmentsProperty().apply { value = !value } }
+			}
 			KEY_PRESSED ( ARGB_STREAM__INCREMENT_SEED) {
 				onAction { streamSeedSetter.incrementStreamSeed() }
 			}
 			KEY_PRESSED(ARGB_STREAM__DECREMENT_SEED) {
 				onAction { streamSeedSetter.decrementStreamSeed() }
 			}
+		},
+		painteraActionSet(CLEAR_CANVAS, MenuActionType.ClearCanvas) {
 			KEY_PRESSED(CLEAR_CANVAS) {
 				verify { dataSource is MaskedSource<*,*> }
 				onAction {
@@ -270,12 +317,26 @@ class ConnectomicsLabelState<D : IntegerType<D>, T>(
 		meshManager.rendererSettings.sceneUpdateDelayMsecProperty.bind(paintera.viewer3D().sceneUpdateDelayMsec)
 		meshManager.refreshMeshes()
 
+		sliceMeshRefresh = (backend as? SourceStateBackendN5<*, *>)?.metadataState?.xyzView?.let { xyzView ->
+			var lastCrop = xyzView.xyzCrop
+			xyzView.activeIntervalProperty.subscribe { _, _ ->
+				val crop = xyzView.xyzCrop
+                val cropChanged = (crop == null) != (lastCrop == null) || (crop != null && !Intervals.equals(crop, lastCrop))
+				lastCrop = crop
+				if (cropChanged)
+					meshManager.refreshMeshes()
+				else
+					meshManager.updateScene()
+			}
+		}
 
 		// TODO make resolution/offset configurable
 	}
 
 	override fun onRemoval(sourceInfo: SourceInfo) {
 		LOG.info("Removed ConnectomicsLabelState {}", name)
+		sliceMeshRefresh?.unsubscribe()
+		sliceMeshRefresh = null
 		meshManager.removeAllMeshes()
 		CommitHandler.showCommitDialog(
 			this,
@@ -335,7 +396,9 @@ class ConnectomicsLabelState<D : IntegerType<D>, T>(
 			compositeProperty(),
 			converter(),
 			meshManager,
-			brushProperties
+			brushProperties,
+			lockedSegments,
+			{ segment: Long -> GoToLabel.goTo(this, segment) }
 		).node.let { it as? VBox ?: VBox(it) }
 
 		val backendMeta = backend.createMetaDataNode()
@@ -557,17 +620,20 @@ class ConnectomicsLabelState<D : IntegerType<D>, T>(
         const val CONVERTER                       = "converter"
         const val CONVERTER_SEED                  = "seed"
 		const val CONVERTER_USER_SPECIFIED_COLORS = "userSpecifiedColors"
+		const val CONVERTER_ALPHA_OVERRIDE_IDS    = "userSpecifiedColorsAlphaOverride"
 		const val CONVERTER_ALPHA                 = "alpha"
 		const val CONVERTER_ACTIVE_FRAGMENT_ALPHA = "activeFragmentAlpha"
 		const val CONVERTER_ACTIVE_SEGMENT_ALPHA  = "activeSegmentAlpha"
 		const val BACKGROUND_ID_VISIBLE           = "backgroundIdVisible"
+		const val CONVERTER_HIDE_LOCKED_SEGMENTS  = "hideLockedSegments"
+		const val CONVERTER_COLOR_FROM_SEGMENT_ID = "colorFromSegmentId"
         const val INTERPOLATION                   = "interpolation"
         const val IS_VISIBLE                      = "isVisible"
         const val RESOLUTION                      = "resolution"
-        const val VIRTUAL_CROP                     = "virtualCrop"
         const val OFFSET                          = "offset"
         const val LABEL_BLOCK_LOOKUP              = "labelBlockLookup"
         const val LOCKED_SEGMENTS                 = "lockedSegments"
+        const val LABEL_MASK                      = "labelMask"
 		//@formatter:on
 	}
 
@@ -590,8 +656,14 @@ class ConnectomicsLabelState<D : IntegerType<D>, T>(
 						m.addProperty(CONVERTER_ACTIVE_FRAGMENT_ALPHA, activeFragmentAlphaProperty().get())
 						m.addProperty(CONVERTER_ACTIVE_SEGMENT_ALPHA, activeSegmentAlphaProperty().get())
 						if (stream.overrideAlpha.get(Label.BACKGROUND) != null) m.addProperty(BACKGROUND_ID_VISIBLE, false)
+						m.addProperty(CONVERTER_HIDE_LOCKED_SEGMENTS, hideLockedSegmentsProperty().get())
+						m.addProperty(CONVERTER_COLOR_FROM_SEGMENT_ID, colorFromSegmentIdProperty().get())
 
 						userSpecifiedColors().asJsonObject()?.let { m.add(CONVERTER_USER_SPECIFIED_COLORS, it) }
+						/* the background id is persisted via BACKGROUND_ID_VISIBLE, not here */
+						stream.overrideAlpha.keys.filter { it != Label.BACKGROUND }.takeIf { it.isNotEmpty() }?.let { ids ->
+							m.add(CONVERTER_ALPHA_OVERRIDE_IDS, JsonArray().apply { ids.forEach { add(it) } })
+						}
 
 					}
 					map.add(CONVERTER, m)
@@ -600,9 +672,12 @@ class ConnectomicsLabelState<D : IntegerType<D>, T>(
 				map.addProperty(IS_VISIBLE, state.isVisible)
 				map.add(RESOLUTION, context[state.resolution])
 				map.add(OFFSET, context[state.offset])
-				state.virtualCrop?.let { map.add(VIRTUAL_CROP, context[it]) }
+				map.addVirtualCrop(state.backend, context)
+				map.addAxes(state.backend)
+				map.addSlicePositions(state.backend)
 				state.labelBlockLookup.takeUnless { state.backend.providesLookup }?.let { map.add(LABEL_BLOCK_LOOKUP, context[it]) }
 				state.lockedSegments.lockedSegmentsCopy().takeIf { it.isNotEmpty() }?.let { map.add(LOCKED_SEGMENTS, context[it]) }
+				state.labelMaskConfig.takeUnless { it.isDefault() }?.let { map.add(LABEL_MASK,context[it]) }
 			}
 			return map
 		}
@@ -645,12 +720,13 @@ class ConnectomicsLabelState<D : IntegerType<D>, T>(
 						val backend = context.fromClassInfo<ConnectomicsLabelBackend<D, T>>(json, BACKEND)!!
 						/* We know we are a label, make sure the backend state knows */
 						(backend as? N5BackendLabel<D,T>)?.metadataState?.isLabel = true
+						restoreAxes(backend, json)
 						val name = json[NAME] ?: backend.name
 						val resolution = context[json, RESOLUTION] ?: backend.resolution
 						val offset = context[json, OFFSET] ?: backend.translation
-						val virtualCrop = context.get<Interval?>(json, VIRTUAL_CROP)
 						backend.updateTransform(resolution, offset)
-						backend.virtualCrop = virtualCrop
+						restoreVirtualCrop(backend, json, context)
+						restoreSlicePositions(backend, json)
 
 						val labelBlockLookup: LabelBlockLookup? = if (backend.providesLookup) null else context[json, LABEL_BLOCK_LOOKUP]
 						val state = ConnectomicsLabelState(
@@ -668,12 +744,15 @@ class ConnectomicsLabelState<D : IntegerType<D>, T>(
 							get<Long>(LAST_SELECTION) { selectedIds.activateAlso(it) }
 							get<JsonObject>(CONVERTER) { converter ->
 								converter.apply {
-									get<JsonObject>(CONVERTER_USER_SPECIFIED_COLORS) { it.toColorMap().forEach { (id, c) -> state.converter.setColor(id, c) } }
+									val alphaOverrideIds = get<JsonArray>(CONVERTER_ALPHA_OVERRIDE_IDS)?.map { it.asLong }?.toSet().orEmpty()
+									get<JsonObject>(CONVERTER_USER_SPECIFIED_COLORS) { it.toColorMap().forEach { (id, c) -> state.converter.setColor(id, c, id in alphaOverrideIds) } }
 									get<Long>(CONVERTER_SEED) { seed -> state.converter.seedProperty().set(seed) }
 									get<Int>(CONVERTER_ALPHA) { alpha -> state.converter.alphaProperty().value = alpha }
 									get<Int>(CONVERTER_ACTIVE_FRAGMENT_ALPHA) { alpha -> state.converter.activeFragmentAlphaProperty().value = alpha }
 									get<Int>(CONVERTER_ACTIVE_SEGMENT_ALPHA) { alpha -> state.converter.activeSegmentAlphaProperty().value = alpha }
 									if (get<Boolean>(BACKGROUND_ID_VISIBLE) == false) stream.overrideAlpha.put(Label.BACKGROUND, 0)
+									get<Boolean>(CONVERTER_HIDE_LOCKED_SEGMENTS) { hide -> state.converter.hideLockedSegmentsProperty().value = hide }
+									get<Boolean>(CONVERTER_COLOR_FROM_SEGMENT_ID) { fromSegment -> state.converter.colorFromSegmentIdProperty().value = fromSegment }
 								}
 							}
 
@@ -682,6 +761,7 @@ class ConnectomicsLabelState<D : IntegerType<D>, T>(
 							isVisible = context[json, IS_VISIBLE]!!
 							context.get<LongArray>(json, SELECTED_IDS) { selectedIds.activate(*it) }
 							context.get<ManagedMeshSettings<*>>(json, ManagedMeshSettings.MESH_SETTINGS_KEY) { meshManager.managedSettings.set(it as ManagedMeshSettings<Long>) }
+							context.get<LabelMaskConfig>(json, LABEL_MASK) { labelMaskConfig.copyFrom(it) }
 							context.get<LongArray>(json, LOCKED_SEGMENTS)?.forEach {
 								lockedSegments.lock(it)
 							}

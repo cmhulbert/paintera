@@ -15,6 +15,8 @@ import kotlinx.coroutines.*
 import net.imglib2.cache.Invalidate
 import net.imglib2.realtransform.AffineTransform3D
 import org.janelia.saalfeldlab.paintera.PainteraDispatchers
+import net.imglib2.Interval
+import java.util.function.UnaryOperator
 import org.janelia.saalfeldlab.paintera.data.DataSource
 import org.janelia.saalfeldlab.paintera.meshes.*
 import org.janelia.saalfeldlab.paintera.meshes.managed.adaptive.AdaptiveResolutionMeshManager
@@ -36,6 +38,9 @@ abstract class MeshManager<Key>(
 	}
 
 	val viewerEnabledProperty: BooleanProperty = SimpleBooleanProperty(false)
+
+	/** pausing interrupts active mesh generators, and blocks new generator from starting until unpaused. */
+	val meshesPausedProperty: BooleanProperty get() = manager.pausedProperty
 
 	protected val manager: AdaptiveResolutionMeshManager<Key> = AdaptiveResolutionMeshManager(
 		source,
@@ -68,7 +73,16 @@ abstract class MeshManager<Key>(
 
 	init {
 		meshStates.addListener(meshStateChangeListener)
+		/* trigger the deferred keys when generation is enabled. */
+		manager.meshGenerationEnabledProperty.subscribe { _, enabled ->
+			if (enabled)
+				meshManagerScope.launch { manager.takeDeferredKeys().forEach { createMeshFor(it) } }
+		}
 	}
+
+	/** Lifts a 3D renderer block back to the slice it is rendered at, so mesh keys built outside the renderer match. */
+	val toSourceInterval: UnaryOperator<Interval>
+		get() = manager.toSourceInterval
 
 	protected val managerCancelAndUpdate = InvalidationListener { manager.requestCancelAndUpdate() }
 
@@ -130,6 +144,21 @@ abstract class MeshManager<Key>(
 				createMeshFor(it)
 			}
 		}
+	}
+
+	/** Clear the cached meshes for [keys].
+	 * Any key that is an active [AdaptiveResolutionMeshManager.meshKeys] is replaced. */
+	open fun refreshMeshes(keys: Set<Key>) {
+		if (keys.isEmpty())
+			return
+
+		@Suppress("UNCHECKED_CAST")
+		(getMeshFor as? Invalidate<ShapeKey<Key>?>)?.invalidateIf { it?.shapeId in keys }
+
+		manager.meshKeys
+			.filter { it in keys }
+			.forEach { manager.replaceMesh(it, false) }
+		manager.requestCancelAndUpdate()
 	}
 
 	open fun subscribeToMeshState(key: Key, valueListener: (MeshGenerator.State?) -> Unit): Subscription {

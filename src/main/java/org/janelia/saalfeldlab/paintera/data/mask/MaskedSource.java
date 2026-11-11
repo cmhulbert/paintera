@@ -13,62 +13,34 @@ import javafx.animation.KeyValue;
 import javafx.animation.Timeline;
 import javafx.beans.binding.Bindings;
 import javafx.beans.binding.BooleanBinding;
-import javafx.beans.property.BooleanProperty;
-import javafx.beans.property.DoubleProperty;
-import javafx.beans.property.ObjectProperty;
-import javafx.beans.property.ReadOnlyBooleanProperty;
-import javafx.beans.property.ReadOnlyStringProperty;
-import javafx.beans.property.SimpleBooleanProperty;
-import javafx.beans.property.SimpleObjectProperty;
-import javafx.beans.property.SimpleStringProperty;
-import javafx.beans.property.StringProperty;
+import javafx.beans.property.*;
 import javafx.beans.value.ChangeListener;
 import javafx.beans.value.ObservableValue;
 import javafx.collections.FXCollections;
 import javafx.collections.ListChangeListener;
 import javafx.collections.ObservableList;
 import javafx.scene.Node;
-import javafx.scene.control.Alert;
-import javafx.scene.control.ButtonType;
-import javafx.scene.control.ProgressBar;
-import javafx.scene.control.ScrollPane;
-import javafx.scene.control.TextArea;
+import javafx.scene.control.*;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.VBox;
 import javafx.util.Duration;
 import javafx.util.Pair;
 import mpicbg.spim.data.sequence.VoxelDimensions;
-import net.imglib2.AbstractInterval;
-import net.imglib2.FinalInterval;
-import net.imglib2.FinalRealInterval;
-import net.imglib2.Interval;
+import net.imglib2.*;
 import net.imglib2.RandomAccess;
-import net.imglib2.RandomAccessible;
-import net.imglib2.RandomAccessibleInterval;
-import net.imglib2.RealInterval;
-import net.imglib2.RealRandomAccessible;
-import net.imglib2.RealRandomAccessibleRealInterval;
 import net.imglib2.algorithm.util.Grids;
 import net.imglib2.cache.Invalidate;
-import net.imglib2.cache.img.CachedCellImg;
-import net.imglib2.cache.img.CellLoader;
-import net.imglib2.cache.img.DiskCachedCellImg;
-import net.imglib2.cache.img.DiskCachedCellImgFactory;
-import net.imglib2.cache.img.DiskCachedCellImgOptions;
-import net.imglib2.cache.img.DiskCellCache;
+import net.imglib2.cache.img.*;
 import net.imglib2.cache.volatiles.CacheHints;
 import net.imglib2.cache.volatiles.LoadingStrategy;
 import net.imglib2.converter.Converters;
 import net.imglib2.converter.TypeIdentity;
 import net.imglib2.img.basictypeaccess.LongAccess;
-import net.imglib2.img.cell.AbstractCellImg;
 import net.imglib2.img.cell.CellGrid;
 import net.imglib2.interpolation.randomaccess.NearestNeighborInterpolatorFactory;
 import net.imglib2.iterator.LocalizingIntervalIterator;
 import net.imglib2.loops.LoopBuilder;
-import net.imglib2.parallel.TaskExecutor;
-import net.imglib2.parallel.TaskExecutors;
 import net.imglib2.realtransform.AffineTransform3D;
 import net.imglib2.realtransform.RealViews;
 import net.imglib2.realtransform.Scale3D;
@@ -94,7 +66,10 @@ import org.janelia.saalfeldlab.net.imglib2.outofbounds.RealOutOfBoundsConstantVa
 import org.janelia.saalfeldlab.net.imglib2.util.AccessedBlocksRandomAccessible;
 import org.janelia.saalfeldlab.net.imglib2.view.BundleView;
 import org.janelia.saalfeldlab.net.imglib2.view.RealRandomAccessibleTriple;
+import org.janelia.saalfeldlab.n5.DatasetAttributes;
 import org.janelia.saalfeldlab.paintera.data.DataSource;
+import org.janelia.saalfeldlab.paintera.data.RandomAccessibleIntervalDataSource;
+import org.janelia.saalfeldlab.paintera.data.XyzView;
 import org.janelia.saalfeldlab.paintera.data.mask.PickOne.PickAndConvert;
 import org.janelia.saalfeldlab.paintera.data.mask.exception.CannotClearCanvas;
 import org.janelia.saalfeldlab.paintera.data.mask.exception.CannotPersist;
@@ -103,36 +78,29 @@ import org.janelia.saalfeldlab.paintera.data.mask.persist.PersistCanvas;
 import org.janelia.saalfeldlab.paintera.data.mask.persist.UnableToPersistCanvas;
 import org.janelia.saalfeldlab.paintera.data.mask.persist.UnableToUpdateLabelBlockLookup;
 import org.janelia.saalfeldlab.paintera.data.n5.BlockSpec;
+import org.janelia.saalfeldlab.paintera.data.n5.N5DataSource;
+import org.janelia.saalfeldlab.paintera.state.metadata.MetadataState;
 import org.janelia.saalfeldlab.paintera.ui.dialogs.PainteraAlerts;
 import org.janelia.saalfeldlab.paintera.util.IntervalHelpers;
 import org.janelia.saalfeldlab.paintera.util.IntervalIterable;
 import org.janelia.saalfeldlab.paintera.util.ReusableIntervalIterator;
 import org.janelia.saalfeldlab.util.TmpVolatileHelpers;
+import org.janelia.saalfeldlab.util.n5.SpatialMapping;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.lang.invoke.MethodHandles;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.ArrayList;
-import java.util.Arrays;
-import java.util.HashMap;
-import java.util.HashSet;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 import java.util.Map.Entry;
-import java.util.Optional;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.IntFunction;
+import java.util.function.LongPredicate;
 import java.util.function.Predicate;
+import java.util.function.LongUnaryOperator;
 import java.util.function.Supplier;
 import java.util.stream.DoubleStream;
 import java.util.stream.IntStream;
@@ -213,6 +181,15 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 
 	private final int[][] blockSizes;
 
+	private final long[][] canvasDimensions;
+
+	private final int[][] canvasBlockSizes;
+
+	/** The view the canvas store is presented through, or null when the source carries no N5 metadata. */
+	private final XyzView canvasXyzView;
+
+	private final boolean canvasIsSliced;
+
 	private final ObjectProperty<SourceMask> currentMaskProperty = new SimpleObjectProperty<>(null);
 
 	private final BooleanProperty isPersistingProperty = new SimpleBooleanProperty(false);
@@ -234,6 +211,10 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 
 	private final BooleanProperty showCanvasOverBackground = new SimpleBooleanProperty(this, "show canvas", true);
 	private final AtomicInteger busyAlertCount = new AtomicInteger();
+
+	private final RandomAccessible<BoolType>[] acceptOverSourceMasks;
+	private volatile IntFunction<RandomAccessible<BoolType>> acceptOverSourceMaskFactory = _ -> null;
+	private volatile Supplier<LongPredicate> acceptPaintLabelFilterFactory = () -> null;
 
 	public MaskedSource(
 			final DataSource<D, T> source,
@@ -281,13 +262,37 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 		this.queue = queue;
 		this.dimensions = IntStream
 				.range(0, source.getNumMipmapLevels())
-				.mapToObj(level -> Intervals.dimensionsAsLongArray(this.source.getSource(0, level)))
+				.mapToObj(level -> source.getGrid(level).getImgDimensions())
 				.toArray(long[][]::new);
 		this.blockSizes = blockSizes;
+
+		/* the canvas is stored nD, like the source, so an edit at one timepoint/channel does not disturb another;
+		 * a source with no N5 metadata is already 3D, so it gets the identity view rather than a null one */
+		final MetadataState canvasMetadataState = (source instanceof N5DataSource<?, ?> n5DataSource) ? n5DataSource.getMetadataState() : null;
+		this.canvasXyzView = source instanceof RandomAccessibleIntervalDataSource<?, ?> raiSource
+				? raiSource.getXyzView()
+				: new XyzView(new int[]{0, 1, 2}, dimensions[0]);
+		this.canvasIsSliced = canvasXyzView.isSliced();
+		if (canvasIsSliced) {
+			final DatasetAttributes attributes = canvasMetadataState.getDatasetAttributes();
+			final SpatialMapping mapping = canvasXyzView.spatialMapping();
+			this.canvasDimensions = new long[dimensions.length][];
+			this.canvasBlockSizes = new int[blockSizes.length][];
+			for (int level = 0; level < dimensions.length; ++level) {
+				/* the spatial axes follow the grid at this level; every other axis spans the dataset */
+				this.canvasDimensions[level] = mapping.toSource(dimensions[level], attributes.getDimensions());
+				this.canvasBlockSizes[level] = mapping.toSource(blockSizes[level], attributes.getBlockSize());
+			}
+		} else {
+			this.canvasDimensions = this.dimensions;
+			this.canvasBlockSizes = this.blockSizes;
+		}
+
 		this.dataCanvases = new DiskCachedCellImg[source.getNumMipmapLevels()];
 		this.canvases = new TmpVolatileHelpers.RaiWithInvalidate[source.getNumMipmapLevels()];
 		this.dMasks = new RealRandomAccessible[this.canvases.length];
 		this.tMasks = new RealRandomAccessible[this.canvases.length];
+		this.acceptOverSourceMasks = new RandomAccessible[this.canvases.length];
 		this.nextCacheDirectory = nextCacheDirectory;
 
 		this.pacD = pacD;
@@ -302,8 +307,8 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 				this.queue,
 				dataCanvases,
 				canvases,
-				this.dimensions,
-				this.blockSizes));
+				this.canvasDimensions,
+				this.canvasBlockSizes));
 		this.cacheDirectory.set(initialCacheDirectory);
 
 		this.affectedBlocksByLabel = new ConcurrentHashMap[canvases.length];
@@ -318,6 +323,79 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 		});
 
 		setMasksConstant();
+	}
+
+	/** 3D XYZ canonical view of the canvas.  */
+	public XyzView getCanvasXyzView() {
+
+		return canvasXyzView;
+	}
+
+	/** The current 3D (x, y, z) slice of the nD data canvas. no-op for a 3D source */
+	private RandomAccessibleInterval<UnsignedLongType> canvasSlice(final int level) {
+
+		return canvasXyzView.toXyz(dataCanvases[level]);
+	}
+
+	private RandomAccessibleInterval<VolatileUnsignedLongType> canvasSliceVolatile(final int level) {
+
+		return canvasXyzView.toXyz(canvases[level].getRai());
+	}
+
+	/** The 3D (x, y, z) slice of the nD data canvas the current mask paints into, not the live one */
+	private RandomAccessibleInterval<UnsignedLongType> canvasSliceAtCurrentMask(final int level) {
+
+		return getCurrentMask().getSpatialMapping().toXyz(dataCanvases[level]);
+	}
+
+	/**
+	 * Maps a 3D block index (over the stored 3D grid at {@code level}) to its nD block index in the canvas store at
+	 * the slice the current mask paints into.
+	 */
+	private LongUnaryOperator xyzToSourceBlock(final int level) {
+
+		final CellGrid canvasGrid = dataCanvases[level].getCellGrid();
+		final long[] canvasGridDimensions = canvasGrid.getGridDimensions();
+		/* the mapping over the canvas grid's block coordinates, so the sliced axes land on the right nD block */
+		final SpatialMapping blockMapping = getCurrentMask().getSpatialMapping().toBlockMapping(canvasGrid);
+
+		final CellGrid xyzGrid = source.getGrid(level);
+		final long[] xyzPos = new long[xyzGrid.numDimensions()];
+		return xyzBlock -> {
+			xyzGrid.getCellGridPositionFlat(xyzBlock, xyzPos);
+			final long[] canvasPos = blockMapping.toSource(xyzPos, blockMapping.getSlicePositions());
+			return IntervalIndexer.positionToIndex(canvasPos, canvasGridDimensions);
+		};
+	}
+
+	private long[] xyzToSourceBlocks(final TLongSet blocksXYZ, final int level) {
+
+		if (!canvasIsSliced) return blocksXYZ.toArray();
+		final LongUnaryOperator toSourceBlock = xyzToSourceBlock(level);
+		final TLongHashSet sourceBlocks = new TLongHashSet();
+		for (final long xyzBlock : blocksXYZ.toArray())
+			sourceBlocks.add(toSourceBlock.applyAsLong(xyzBlock));
+		return sourceBlocks.toArray();
+	}
+
+	private long xyzToSourceBlock(final long blockXYZ, final int level) {
+
+		return canvasIsSliced ? xyzToSourceBlock(level).applyAsLong(blockXYZ) : blockXYZ;
+	}
+
+	/** convert the modified 3D XYZ blocks to nD before storing in the affectedBlocks list */
+	private void addAffectedBlocksForLabel(final int level, final long labelId, final TLongSet blocksXYZ) {
+
+		final long[] canvasBlocks = xyzToSourceBlocks(blocksXYZ, level);
+		synchronized (affectedBlocksByLabel) {
+			affectedBlocksByLabel[level].computeIfAbsent(labelId, key -> new TLongHashSet()).addAll(canvasBlocks);
+		}
+	}
+
+	/** The nD grid the canvas store is allocated over at {@code level}. */
+	public CellGrid getCanvasGrid(final int level) {
+
+		return dataCanvases[level].getCellGrid();
 	}
 
 	public ReadOnlyBooleanProperty isApplyingMaskProperty() {
@@ -368,6 +446,11 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 
 	private void setCurrentMask(SourceMask mask) {
 
+
+		/* set the masks spatial mapping to the current xyz SpatialMapping. The mask is 3D, so
+		* this slice cannot move while the mask is active*/
+		if (mask != null)
+			mask.setSpatialMapping(canvasXyzView.spatialMapping());
 		this.currentMaskProperty.set(mask);
 	}
 
@@ -489,6 +572,7 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 
 		if (mask == null || Intervals.isEmpty(Intervals.intersect(mask.getRai(), paintedInterval)))
 			return;
+		final Predicate<Long> paintLabelFilter = withPaintedLabelFilter(acceptAsPainted);
 		final var applyMaskThread = new Thread(() -> {
 			Thread.currentThread().setName("apply mask");
 			synchronized (this) {
@@ -503,65 +587,79 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 
 			LOG.debug("Applying mask: {}", mask);
 			final MaskInfo maskInfo = mask.getInfo();
-			final CachedCellImg<UnsignedLongType, ?> canvas = dataCanvases[maskInfo.level];
-			final CellGrid grid = canvas.getCellGrid();
+			final RandomAccessibleInterval<UnsignedLongType> canvas = canvasSliceAtCurrentMask(maskInfo.level);
+			final CellGrid grid = source.getGrid(maskInfo.level);
 
 			final int[] blockSize = new int[grid.numDimensions()];
 			grid.cellDimensions(blockSize);
 
-			final FinalInterval paintedIntervalOverCanvas = Intervals.intersect(canvas, paintedInterval);
+			/* The canvas is over the full source image, but the data source may be a cropped subset.
+			* This is necessary since the crop can dynamically move. but it means we need to
+			* restrict to the data source not the crop */
+            final RandomAccessibleInterval<D> dataSource = source.getDataSource(0, maskInfo.level);
+            final FinalInterval paintedIntervalOverCanvas = Intervals.intersect(dataSource, paintedInterval);
 
-			final TLongSet affectedBlocks = affectedBlocks(mask.getRai(), canvas.getCellGrid(), paintedIntervalOverCanvas);
+			final TLongSet affectedBlocks = affectedBlocks(mask.getRai(), grid, paintedIntervalOverCanvas);
 
-			final var labelToBlocks = paintAffectedPixels(
-					affectedBlocks,
-					mask,
-					canvas,
-					canvas.getCellGrid(),
-					paintedIntervalOverCanvas,
-					acceptAsPainted);
-
-			for (var label : labelToBlocks.entrySet()) {
-				this.affectedBlocksByLabel[maskInfo.level].computeIfAbsent(label.getKey(), k -> new TLongHashSet()).addAll(label.getValue());
+			final ExecutorService paintPool = Executors.newFixedThreadPool(
+					Runtime.getRuntime().availableProcessors(),
+					new ThreadFactoryBuilder().setNameFormat("paint-affected-pixels-%d").build());
+			final Map<Long, TLongHashSet> labelToBlocks;
+			try {
+				labelToBlocks = paintAffectedPixels(
+						affectedBlocks,
+						mask,
+						canvas,
+						grid,
+						paintedIntervalOverCanvas,
+						paintLabelFilter,
+						acceptOverSourceMasks[maskInfo.level],
+						paintPool);
+			} finally {
+				paintPool.shutdown();
 			}
 
-			final SourceMask currentMaskBeforePropagation = this.getCurrentMask();
-			synchronized (this) {
-				setCurrentMask(null);
+			/* affected blocks is the entire bounding box. We need to determine whch blocks actual contain painted pixels.
+			* This is just the unique of all `affectedBlocksByLabel` */
+			final TLongSet paintedBlocks = new TLongHashSet();
+			for (var label : labelToBlocks.entrySet()) {
+				addAffectedBlocksForLabel(maskInfo.level, label.getKey(), label.getValue());
+				paintedBlocks.addAll(label.getValue());
 			}
 
 			final TLongSet paintedBlocksAtHighestResolution = this.scaleBlocksToLevel(
-					affectedBlocks,
+					paintedBlocks,
 					maskInfo.level,
 					0);
 
 			LOG.debug("Added affected block: {}", affectedBlocksByLabel[maskInfo.level]);
-			this.affectedBlocks.addAll(paintedBlocksAtHighestResolution);
+			long[] sourceBlocks = xyzToSourceBlocks(paintedBlocksAtHighestResolution, 0);
+			this.affectedBlocks.addAll(sourceBlocks);
 
 			propagationExecutor.submit(() -> {
 				try {
 					propagateMask(
 							mask.getRai(),
-							affectedBlocks,
+							paintedBlocks,
 							maskInfo.level,
 							paintedIntervalOverCanvas,
-							acceptAsPainted,
+							paintLabelFilter,
 							propagationExecutor);
 				} finally {
-					setMasksConstant();
+					/* the mask stays current through propagation; the slice it paints into is read from it */
 					synchronized (this) {
+						setCurrentMask(null);
+						setMasksConstant();
 						LOG.debug("Done applying mask!");
 						this.isApplyingMask.set(false);
 					}
 					// free resources
-					if (currentMaskBeforePropagation != null) {
-						if (currentMaskBeforePropagation.getShutdown() != null)
-							currentMaskBeforePropagation.getShutdown().run();
-						if (currentMaskBeforePropagation.getInvalidate() != null)
-							currentMaskBeforePropagation.getInvalidate().invalidateAll();
-						if (currentMaskBeforePropagation.getInvalidateVolatile() != null)
-							currentMaskBeforePropagation.getInvalidateVolatile().invalidateAll();
-					}
+					if (mask.getShutdown() != null)
+						mask.getShutdown().run();
+					if (mask.getInvalidate() != null)
+						mask.getInvalidate().invalidateAll();
+					if (mask.getInvalidateVolatile() != null)
+						mask.getInvalidateVolatile().invalidateAll();
 
 					this.isBusy.set(false);
 				}
@@ -593,11 +691,11 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 
 		if (mask == null)
 			return;
+		final Predicate<Long> paintLabelFilter = withPaintedLabelFilter(acceptAsPainted);
 
-		final ExecutorService applyPool = Executors.newFixedThreadPool(
-				Runtime.getRuntime().availableProcessors(),
-				new ThreadFactoryBuilder().setNameFormat("apply-thread-%d").build()
-		);
+		int nThreads = Runtime.getRuntime().availableProcessors();
+		final ExecutorService applyService = Executors.newFixedThreadPool(nThreads, new ThreadFactoryBuilder().setNameFormat("apply-thread-%d").build());
+		final ExecutorService paintPixelService = Executors.newFixedThreadPool(nThreads, new ThreadFactoryBuilder().setNameFormat("paint-affected-pixels-%d").build());
 		final ArrayList<Future<?>> applies = new ArrayList<>();
 		synchronized (this) {
 			final boolean maskCanBeApplied = !this.isCreatingMask() && this.getCurrentMask() == mask && !this.isApplyingMask.get() && !this.isPersisting();
@@ -610,22 +708,25 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 		}
 		var expectedTasks = intervals.size() * 2;
 		final var completedTasks = new AtomicInteger();
+		final List<PaintedRegion> paintedRegions = new ArrayList<>(intervals.size());
 
 		final MaskInfo maskInfo = mask.getInfo();
-		final CachedCellImg<UnsignedLongType, ?> canvas = dataCanvases[maskInfo.level];
-		final CellGrid grid = canvas.getCellGrid();
+		/* paint into the 3D slice of the (possibly nD) canvas the mask was made at; the stored 3D grid is used for the block math */
+		final RandomAccessibleInterval<UnsignedLongType> canvas = canvasSliceAtCurrentMask(maskInfo.level);
+		final CellGrid grid = source.getGrid(maskInfo.level);
 		final RandomAccessibleInterval<UnsignedLongType> maskRai = mask.getRai();
 
 		/* Start as busy, so a new mask isn't generated until we are done applying this one. */
 		this.isBusy.set(true);
 
+		final Interval dataSource = source.getDataSource(0, maskInfo.level);
 		for (Interval interval : intervals) {
-			final FinalInterval intervalOverCanvas = Intervals.intersect(canvas, interval);
+			final FinalInterval intervalOverCanvas = Intervals.intersect(dataSource, interval);
 			if (Intervals.isEmpty(intervalOverCanvas))
 				continue;
 
 
-			var applyFuture = applyPool.submit(() -> {
+			var applyFuture = applyService.submit(() -> {
 				final int[] blockSize = new int[grid.numDimensions()];
 				grid.cellDimensions(blockSize);
 
@@ -637,48 +738,34 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 						canvas,
 						grid,
 						intervalOverCanvas,
-						acceptAsPainted);
+						paintLabelFilter,
+						acceptOverSourceMasks[maskInfo.level],
+						paintPixelService);
 
 				InvokeOnJavaFXApplicationThread.invoke(() -> {
-					final double progress = completedTasks.incrementAndGet() / (double)expectedTasks;
+					final double progress = completedTasks.incrementAndGet() / (double) expectedTasks;
 					progressBinding.set(progress);
 				});
 
-				final Map<Long, TLongHashSet> blocksByLabelByLevel = this.affectedBlocksByLabel[maskInfo.level];
-				synchronized (blocksByLabelByLevel) {
-					for (var label : labelToBlocks.entrySet()) {
-						blocksByLabelByLevel.computeIfAbsent(label.getKey(), k -> new TLongHashSet()).addAll(label.getValue());
-					}
+				final TLongSet paintedBlocks = new TLongHashSet();
+				for (var label : labelToBlocks.entrySet()) {
+					addAffectedBlocksForLabel(maskInfo.level, label.getKey(), label.getValue());
+					paintedBlocks.addAll(label.getValue());
 				}
 
 				final TLongSet paintedBlocksAtHighestResolution = this.scaleBlocksToLevel(
-						directlyAffectedBlocks,
+						paintedBlocks,
 						maskInfo.level,
 						0);
 
-				LOG.debug("Added affected block: {}", blocksByLabelByLevel);
+				LOG.debug("Added affected block: {}", affectedBlocksByLabel[maskInfo.level]);
 				synchronized (affectedBlocks) {
-					affectedBlocks.addAll(paintedBlocksAtHighestResolution);
+					affectedBlocks.addAll(xyzToSourceBlocks(paintedBlocksAtHighestResolution, 0));
 				}
 
-				try {
-					propagationExecutor.submit(
-							() -> propagateMask(
-									maskRai,
-									directlyAffectedBlocks,
-									maskInfo.level,
-									intervalOverCanvas,
-									acceptAsPainted,
-									propagationExecutor)
-					).get();
-					InvokeOnJavaFXApplicationThread.invoke(() -> {
-						final double progress = completedTasks.incrementAndGet() / (double)expectedTasks;
-						progressBinding.set(progress);
-					});
-				} catch (InterruptedException | ExecutionException e) {
-					throw new RuntimeException(e);
+				synchronized (paintedRegions) {
+					paintedRegions.add(new PaintedRegion(paintedBlocks, intervalOverCanvas));
 				}
-
 			});
 			applies.add(applyFuture);
 		}
@@ -688,6 +775,19 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 			} catch (InterruptedException | ExecutionException e) {
 				throw new RuntimeException(e);
 			}
+		}
+
+		/* ensure all intervals are painted before propagation */
+		try {
+			propagationExecutor.submit(
+					() -> propagateMask(maskRai, paintedRegions, maskInfo.level, paintLabelFilter, propagationExecutor)
+			).get();
+			InvokeOnJavaFXApplicationThread.invoke(() -> {
+				final double progress = completedTasks.addAndGet(paintedRegions.size()) / (double) expectedTasks;
+				progressBinding.set(progress);
+			});
+		} catch (InterruptedException | ExecutionException e) {
+			throw new RuntimeException(e);
 		}
 		InvokeOnJavaFXApplicationThread.invoke(() -> progressBinding.set(1.0));
 
@@ -705,7 +805,8 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 		if (mask.getInvalidateVolatile() != null)
 			mask.getInvalidateVolatile().invalidateAll();
 
-		applyPool.shutdown();
+		applyService.shutdown();
+		paintPixelService.shutdown();
 		this.isBusy.set(false);
 	}
 
@@ -718,6 +819,7 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 			this.tMasks[level] = ConstantUtils.constantRealRandomAccessible(
 					new VolatileUnsignedLongType(Label.INVALID),
 					NUM_DIMENSIONS);
+			this.acceptOverSourceMasks[level] = null;
 		}
 	}
 
@@ -742,8 +844,8 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 			return blocks;
 		}
 
-		final CellGrid grid = this.dataCanvases[blocksLevel].getCellGrid();
-		final CellGrid targetGrid = this.dataCanvases[targetLevel].getCellGrid();
+		final CellGrid grid = source.getGrid(blocksLevel);
+		final CellGrid targetGrid = source.getGrid(targetLevel);
 		final double[] toTargetScale = DataSource.getRelativeScales(this, 0, blocksLevel, targetLevel);
 		return org.janelia.saalfeldlab.util.grids.Grids.getRelevantBlocksInTargetGrid(
 				blocks.toArray(),
@@ -767,15 +869,10 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 
 		toTargetScale.apply(positionDouble, positionDouble);
 
-		Arrays.setAll(targetPosition, d -> (long)Math.ceil(positionDouble[d]));
+		Arrays.setAll(targetPosition, d -> (long) Math.ceil(positionDouble[d]));
 	}
 
 	public void resetMasks() throws MaskInUse {
-
-		resetMasks(true);
-	}
-
-	public void resetMasks(final boolean clearOldMask) throws MaskInUse {
 
 		synchronized (this) {
 			final boolean canNotResetMask = isCreatingMask() || isApplyingMask.get();
@@ -790,11 +887,27 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 			setCurrentMask(null);
 			this.isBusy.set(true);
 		}
-		if (clearOldMask) {
-			setMasksConstant();
-		}
+        setMasksConstant();
 
 		this.isBusy.set(false);
+	}
+
+	/**
+	 * Hide the current mask from display without shutting down its store, so the same {@link SourceMask}
+	 * can be re-shown later via {@link #setMask}. Unlike {@link #resetMasks}, the mask is preserved (no
+	 * {@code shutdown} is run); the caller keeps the reference and is responsible for eventually shutting it
+	 * down. While hidden the original source is shown (constant-INVALID overlay). After this call
+	 * {@code getCurrentMask()} is {@code null}, so {@link #setMask} can re-wire the same mask cheaply.
+	 */
+	public synchronized void hideCurrentMask() throws MaskInUse {
+
+		final boolean canNotHide = isCreatingMask() || isApplyingMask.get();
+		if (canNotHide) {
+			LOG.error("Cannot hide mask: is creating mask? {} is applying mask? {}", isCreatingMask(), isApplyingMask.get());
+			throw new MaskInUse("Cannot hide the mask.");
+		}
+		setCurrentMask(null);
+		setMasksConstant();
 	}
 
 	public void forgetCanvases() throws CannotClearCanvas {
@@ -802,6 +915,9 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 		synchronized (this) {
 			if (this.isPersisting())
 				throw new CannotClearCanvas("Currently persisting canvas -- try again later.");
+			/* propagation reads the current mask, and writes into the canvases being cleared */
+			if (isCreatingMask() || isApplyingMask.get())
+				throw new CannotClearCanvas("Currently applying mask -- try again later.");
 			setCurrentMask(null);
 		}
 		clearCanvases();
@@ -861,7 +977,7 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 		VBox.setVgrow(progressBar, Priority.ALWAYS);
 
 		InvokeOnJavaFXApplicationThread.invoke(() -> isCommittingDialog.getDialogPane().setContent(content));
-		states.addListener((ListChangeListener<String>)change -> statesText.setText(String.join("\n", states)));
+		states.addListener((ListChangeListener<String>) change -> statesText.setText(String.join("\n", states)));
 		synchronized (this) {
 			okButton.disableProperty().bind(isPersistingProperty);
 		}
@@ -931,9 +1047,11 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 				nextState.accept("Successfully finished committing canvas.");
 			}
 		}).onEnd((result, cause) -> {
-			animateProgressBar.accept(1.0);
-			this.isPersistingProperty.set(false);
-			this.isBusy.set(false);
+			InvokeOnJavaFXApplicationThread.invoke(() -> {
+				animateProgressBar.accept(1.0);
+				this.isPersistingProperty.set(false);
+				this.isBusy.set(false);
+			});
 		}).onFailed(cause -> {
 			synchronized (this) {
 				LOG.error("Unable to commit canvas", cause);
@@ -968,7 +1086,7 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 		} else {
 			final RealRandomAccessible<VolatileUnsignedLongType> canvas = Views.interpolate(
 					Views.extendValue(
-							this.canvases[level].getRai(),
+							canvasSliceVolatile(level),
 							new VolatileUnsignedLongType(Label.INVALID)
 					), new NearestNeighborInterpolatorFactory<>()
 			);
@@ -983,9 +1101,15 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 		}
 
 		// extend the interpolated source with the specified out of bounds value
-		final RealInterval bounds = new FinalRealInterval(source.getSource(time, level));
+        final RealInterval cropInterval = getCropInterval(level);
+        final RealInterval bounds = cropInterval != null ? cropInterval : new FinalRealInterval(source.getSource(time, level));
 		final RealRandomAccessibleRealInterval<T> boundedSource = new FinalRealRandomAccessibleRealInterval<>(sourceToExtend, bounds);
 		return new ExtendedRealRandomAccessibleRealInterval<>(boundedSource, new RealOutOfBoundsConstantValueFactory<>(extensionT.copy()));
+	}
+
+	@Override public RealInterval getCropInterval(final int level) {
+
+		return source.getCropInterval(level);
 	}
 
 	@Override
@@ -1056,7 +1180,7 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 		} else {
 			final RealRandomAccessible<UnsignedLongType> dataCanvas = Views.interpolate(
 					Views.extendValue(
-							dataCanvases[level],
+							canvasSlice(level),
 							new UnsignedLongType(Label.INVALID)
 					),
 					new NearestNeighborInterpolatorFactory<>()
@@ -1070,7 +1194,8 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 		}
 
 		// extend the interpolated source with the specified out of bounds value
-		final RealInterval bounds = new FinalRealInterval(source.getDataSource(t, level));
+        final RealInterval cropInterval = getCropInterval(level);
+        final RealInterval bounds = cropInterval != null ? cropInterval : new FinalRealInterval(source.getDataSource(t, level));
 		final RealRandomAccessibleRealInterval<D> boundedDataSource = new FinalRealRandomAccessibleRealInterval<>(dataSourceToExtend, bounds);
 		return new ExtendedRealRandomAccessibleRealInterval<>(boundedDataSource, new RealOutOfBoundsConstantValueFactory<>(extensionD.copy()));
 	}
@@ -1084,7 +1209,7 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 	public RandomAccessibleInterval<UnsignedLongType> getReadOnlyDataCanvas(final int t, final int level) {
 
 		return Converters.convert(
-				(RandomAccessibleInterval<UnsignedLongType>)this.dataCanvases[level],
+				canvasSlice(level),
 				new TypeIdentity<>(),
 				new UnsignedLongType()
 		);
@@ -1100,51 +1225,79 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 	}
 
 	/**
+	 * Factory of the {@link AcceptLabelMasks} per level, called when a mask is set. null means no mask
+	 */
+	public void setAcceptOverSourceMask(final IntFunction<RandomAccessible<BoolType>> acceptOverSourceAtLevel) {
+
+		this.acceptOverSourceMaskFactory = acceptOverSourceAtLevel;
+	}
+
+	/**
+	 * Supplier of a filter over the painted labels, called at the start of each apply. null means no filter
+	 */
+	public void setAcceptPaintLabelFilter(final Supplier<LongPredicate> paintedLabelFilterFactory) {
+
+		this.acceptPaintLabelFilterFactory = paintedLabelFilterFactory;
+	}
+
+	private Predicate<Long> withPaintedLabelFilter(final Predicate<Long> acceptPaintLabel) {
+
+		final LongPredicate filter = this.acceptPaintLabelFilterFactory.get();
+		if (filter == null)
+			return acceptPaintLabel;
+		return label -> acceptPaintLabel.test(label) && filter.test(label);
+	}
+
+	/**
 	 * Downsample affected blocks of img.
 	 *
 	 * @param source
 	 * @param img
-	 * @param affectedBlocks
+	 * @param paintedIntervals
 	 * @param steps
-	 * @param interval
 	 * @param propagationExecutor
 	 * @return map of labels to modified block ids
 	 */
 	private static Map<Long, Set<Long>> downsampleBlocks(
 			final RandomAccessible<UnsignedLongType> source,
-			final CachedCellImg<UnsignedLongType, LongAccess> img,
-			final TLongSet affectedBlocks,
+			final RandomAccessibleInterval<UnsignedLongType> img,
+			final CellGrid grid,
+			final List<Interval> paintedIntervals,
 			final int[] steps,
-			final Interval interval,
+			final RandomAccessible<BoolType> acceptLabelMaskAtTarget,
 			final ExecutorService propagationExecutor) {
 
-		final TaskExecutor taskExecutor = TaskExecutors.forExecutorService(propagationExecutor);
-
-		final BlockSpec blockSpec = new BlockSpec(img.getCellGrid());
+		/* img is the (possibly nD) canvas's current 3D slice; write through it, addressed by the carried 3D grid */
+		final BlockSpec blockSpec = new BlockSpec(grid);
 
 		final long[] intersectedCellMin = new long[blockSpec.grid.numDimensions()];
 		final long[] intersectedCellMax = new long[blockSpec.grid.numDimensions()];
 
 		final Map<Long, Set<Long>> blocksModifiedByLabel = new HashMap<>();
-		LOG.debug("Initializing affected blocks: {}", affectedBlocks);
 		final var labelsForBlockFutures = new ArrayList<Future<Pair<Long, Set<Long>>>>();
-		for (final TLongIterator it = affectedBlocks.iterator(); it.hasNext(); ) {
-			final long blockId = it.next();
-			blockSpec.fromLinearIndex(blockId);
+		for (final Interval painted : paintedIntervals) {
+			final Interval paintedOverImg = Intervals.intersect(img, painted);
+			if (Intervals.isEmpty(paintedOverImg))
+				continue;
 
-			Arrays.setAll(intersectedCellMin, d -> blockSpec.min[d]);
-			Arrays.setAll(intersectedCellMax, d -> blockSpec.max[d]);
+			for (final TLongIterator it = affectedBlocks(blockSpec.grid, paintedOverImg).iterator(); it.hasNext(); ) {
+				final long blockId = it.next();
+				blockSpec.fromLinearIndex(blockId);
 
-			intersect(intersectedCellMin, intersectedCellMax, interval);
+				Arrays.setAll(intersectedCellMin, d -> blockSpec.min[d]);
+				Arrays.setAll(intersectedCellMax, d -> blockSpec.max[d]);
 
-			if (isNonEmpty(intersectedCellMin, intersectedCellMax)) {
-				LOG.trace("Downsampling for intersected min/max: {} {}", intersectedCellMin, intersectedCellMax);
-				final long[] min = new long[intersectedCellMin.length];
-				final long[] max = new long[intersectedCellMax.length];
-				System.arraycopy(intersectedCellMin, 0, min, 0, min.length);
-				System.arraycopy(intersectedCellMax, 0, max, 0, max.length);
-				final var future = propagationExecutor.submit(() -> new Pair<>(blockId, downsample(source, Views.interval(img, min, max), steps)));
-				labelsForBlockFutures.add(future);
+				intersect(intersectedCellMin, intersectedCellMax, paintedOverImg);
+
+				if (isNonEmpty(intersectedCellMin, intersectedCellMax)) {
+					LOG.trace("Downsampling for intersected min/max: {} {}", intersectedCellMin, intersectedCellMax);
+					final long[] min = new long[intersectedCellMin.length];
+					final long[] max = new long[intersectedCellMax.length];
+					System.arraycopy(intersectedCellMin, 0, min, 0, min.length);
+					System.arraycopy(intersectedCellMax, 0, max, 0, max.length);
+					final var future = propagationExecutor.submit(() -> new Pair<>(blockId, downsample(source, Views.interval(img, min, max), steps, acceptLabelMaskAtTarget)));
+					labelsForBlockFutures.add(future);
+				}
 			}
 		}
 		for (Future<Pair<Long, Set<Long>>> labelsForBlockFuture : labelsForBlockFutures) {
@@ -1169,7 +1322,8 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 	private static <T extends IntegerType<T>> Set<Long> downsample(
 			final RandomAccessible<T> source,
 			final RandomAccessibleInterval<T> target,
-			final int[] steps) {
+			final int[] steps,
+			final RandomAccessible<BoolType> acceptLabelMaskAtTarget) {
 
 		LOG.debug(
 				"Downsampling ({} {}) with steps {}",
@@ -1185,6 +1339,7 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 
 		final RandomAccess<T> zeroMinSourceRA = zeroMinSource.randomAccess();
 		final RandomAccess<T> zeroMinTargetRA = zeroMinTarget.randomAccess();
+		final RandomAccess<BoolType> zeroMinAcceptRA = acceptLabelMaskAtTarget == null ? null : Views.zeroMin(Views.interval(acceptLabelMaskAtTarget, target)).randomAccess();
 
 		final ReusableIntervalIterator sourceIntervalIterator = new ReusableIntervalIterator(sourceInterval);
 		final long[] sourcePosMin = new long[zeroMinSource.numDimensions()];
@@ -1197,6 +1352,9 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 
 		var sourceTileIterable = new IntervalIterable(sourceIntervalIterator);
 		for (long[] targetPos : new IntervalIterable(new LocalizingIntervalIterator(zeroMinTarget))) {
+			if (zeroMinAcceptRA != null && !zeroMinAcceptRA.setPositionAndGet(targetPos).get())
+				continue;
+
 			for (int i = 0; i < sourcePosMin.length; i++) {
 				sourcePosMin[i] = targetPos[i] * steps[i];
 				sourcePosMax[i] = sourcePosMin[i] + steps[i] - 1;
@@ -1226,11 +1384,50 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 		return labels;
 	}
 
+	/**
+	 * Get every label modified since the last commit.
+	 * Cleared when the canvas is cleared
+	 *
+	 * @return modified labels since last commit.
+	 */
+	public TLongSet getModifiedLabels() {
+
+		final TLongSet labels = new TLongHashSet();
+		for (final ConcurrentHashMap<Long, TLongHashSet> blocksByLabel : this.affectedBlocksByLabel)
+			blocksByLabel.keySet().forEach(labels::add);
+		return labels;
+	}
+
+	/** Blocks modified by {@code id} since the last commit, as indices into {@link #getCanvasGrid(int)} at {@code level}. */
 	public TLongSet getModifiedBlocks(final int level, final long id) {
 
 		LOG.debug("Getting modified blocks for level={} and id={}", level, id);
 		return Optional.ofNullable(this.affectedBlocksByLabel[level].get(id)).map(TLongHashSet::new).orElseGet(
 				TLongHashSet::new);
+	}
+
+	private List<Interval> paintedIntervalsAtLevel(
+			final TLongSet paintedBlocks,
+			final int paintedLevel,
+			final Interval paintedInterval,
+			final int targetLevel) {
+
+		final BlockSpec blockSpec = new BlockSpec(source.getGrid(paintedLevel));
+		final List<Interval> intervals = new ArrayList<>(paintedBlocks.size());
+		final long[] min = new long[blockSpec.grid.numDimensions()];
+		final long[] max = new long[blockSpec.grid.numDimensions()];
+
+		for (final TLongIterator it = paintedBlocks.iterator(); it.hasNext(); ) {
+			blockSpec.fromLinearIndex(it.next());
+			Arrays.setAll(min, d -> blockSpec.min[d]);
+			Arrays.setAll(max, d -> blockSpec.max[d]);
+			intersect(min, max, paintedInterval);
+			if (isNonEmpty(min, max)) {
+				final var targetInterval = scaleIntervalToLevel(new FinalInterval(min, max), paintedLevel, targetLevel);
+				intervals.add(targetInterval);
+			}
+		}
+		return intervals;
 	}
 
 	private void propagateMask(
@@ -1241,57 +1438,115 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 			final Predicate<Long> isPaintedForeground,
 			final ExecutorService propagationExecutor) {
 
-		final RandomAccessibleInterval<UnsignedLongType> atPaintedLevel = dataCanvases[paintedLevel];
+		for (int lowerResLevel = paintedLevel + 1; lowerResLevel < getNumMipmapLevels(); ++lowerResLevel)
+			downsampleToLevel(paintedLevel, paintedBlocksAtPaintedScale, intervalAtPaintedScale, lowerResLevel, propagationExecutor);
+
+		upsampleFromPaintedLevel(mask, paintedLevel, paintedBlocksAtPaintedScale, intervalAtPaintedScale, isPaintedForeground);
+	}
+
+	private record PaintedRegion(TLongSet blocks, Interval interval) {
+	}
+
+	private void propagateMask(
+			final RandomAccessibleInterval<UnsignedLongType> mask,
+			final List<PaintedRegion> regions,
+			final int paintedLevel,
+			final Predicate<Long> isPaintedForeground,
+			final ExecutorService propagationExecutor) {
+
 		for (int lowerResLevel = paintedLevel + 1; lowerResLevel < getNumMipmapLevels(); ++lowerResLevel) {
-			final CachedCellImg<UnsignedLongType, LongAccess> lowerResCanvas = dataCanvases[lowerResLevel];
-			final double[] paintedToLowerScales = DataSource.getRelativeScales(this, 0, paintedLevel, lowerResLevel);
-			final Interval intervalAtLowerRes = scaleIntervalToLevel(intervalAtPaintedScale, paintedLevel, lowerResLevel);
-
-			LOG.debug("Downsampling level {} of {}", lowerResLevel, getNumMipmapLevels());
-
-			if (DoubleStream.of(paintedToLowerScales).filter(d -> Math.round(d) != d).count() > 0) {
-				LOG.error(
-						"Non-integer relative scales found for levels {} and {}: {} -- this does not make sense for label data -- aborting.",
-						paintedLevel,
-						lowerResLevel,
-						paintedToLowerScales
-				);
-				throw new RuntimeException("Non-integer relative scales: " + Arrays.toString(paintedToLowerScales));
-			}
-			final TLongSet affectedBlocksAtLowerRes = this.scaleBlocksToLevel(paintedBlocksAtPaintedScale, paintedLevel, lowerResLevel);
-			LOG.debug("Affected blocks at level {}: {}", lowerResLevel, affectedBlocksAtLowerRes);
-			LOG.debug("Interval at lower resolution level: {} {}", Intervals.minAsLongArray(intervalAtLowerRes), Intervals.maxAsLongArray(intervalAtLowerRes));
-
-			// downsample
-			final int[] steps = DoubleStream.of(paintedToLowerScales).mapToInt(d -> (int)d).toArray();
-			LOG.debug("Downsample step size: {}", steps);
-			final var blocksModifiedByLabel = downsampleBlocks(
-					Views.extendValue(atPaintedLevel, new UnsignedLongType(Label.INVALID)),
-					lowerResCanvas,
-					affectedBlocksAtLowerRes,
-					steps,
-					intervalAtLowerRes,
-					propagationExecutor);
-			for (Entry<Long, Set<Long>> entry : blocksModifiedByLabel.entrySet()) {
-				final Long labelId = entry.getKey();
-				final Set<Long> blocks = entry.getValue();
-				synchronized (affectedBlocksByLabel) {
-					affectedBlocksByLabel[lowerResLevel].computeIfAbsent(labelId, k -> new TLongHashSet()).addAll(blocks);
-				}
-			}
-			LOG.debug("Downsampled level {}", lowerResLevel);
+			for (final PaintedRegion region : regions)
+				downsampleToLevel(paintedLevel, region.blocks(), region.interval(), lowerResLevel, propagationExecutor);
 		}
 
-		for (int higherResLevel = paintedLevel - 1; higherResLevel >= 0; --higherResLevel) {
+		for (final PaintedRegion region : regions)
+			upsampleFromPaintedLevel(mask, paintedLevel, region.blocks(), region.interval(), isPaintedForeground);
+	}
+
+	/**
+	 * Given a set of painted blocks at some initial painted scale level, downsample to a target level.
+	 * <p>
+	 * This does NOT downsample directly from {@code initialPaintLevel} to {@code targetDownsampleLevel}.
+	 * Instead, it will always downsample from {@code targetDownsampleLevel - 1} -> {@code targetDownsampleLevel}.
+	 * <p>
+	 * The initial paint level is provided to correctly downsample only over the modified blocks.
+	 *
+	 * @param initialPaintLevel           paint level of the initial paint operation
+	 * @param paintedBlocksAtPaintedScale set of linear block IDs at {@code initialPaintLevel}
+	 * @param intervalAtPaintedScale      painted region at {@code initialPaintLevel}
+	 * @param targetDownsampleLevel       target level to downsample to
+	 * @param propagationExecutor
+	 */
+	private void downsampleToLevel(
+			final int initialPaintLevel,
+			final TLongSet paintedBlocksAtPaintedScale,
+			final Interval intervalAtPaintedScale,
+			final int targetDownsampleLevel,
+			final ExecutorService propagationExecutor) {
+
+		final int sourceLevel = targetDownsampleLevel - 1;
+		/* propagate within the painted 3D slice of each (possibly nD) canvas level; the carried 3D grids drive the
+		 * block math and the slice views write through to the right nD slab */
+		final RandomAccessibleInterval<UnsignedLongType> atSourceLevel = canvasSliceAtCurrentMask(sourceLevel);
+		final RandomAccessibleInterval<UnsignedLongType> lowerResCanvas = canvasSliceAtCurrentMask(targetDownsampleLevel);
+		final double[] paintedToLowerScales = DataSource.getRelativeScales(this, 0, sourceLevel, targetDownsampleLevel);
+		final Interval intervalAtLowerRes = scaleIntervalToLevel(intervalAtPaintedScale, initialPaintLevel, targetDownsampleLevel);
+
+		LOG.debug("Downsampling level {} of {}", targetDownsampleLevel, getNumMipmapLevels());
+
+		if (DoubleStream.of(paintedToLowerScales).filter(d -> Math.round(d) != d).count() > 0) {
+			LOG.error(
+					"Non-integer relative scales found for levels {} and {}: {} -- this does not make sense for label data -- aborting.",
+					initialPaintLevel,
+					targetDownsampleLevel,
+					paintedToLowerScales
+			);
+			throw new RuntimeException("Non-integer relative scales: " + Arrays.toString(paintedToLowerScales));
+		}
+		LOG.debug("Interval at lower resolution level: {} {}", Intervals.minAsLongArray(intervalAtLowerRes), Intervals.maxAsLongArray(intervalAtLowerRes));
+
+		// downsample
+		final int[] steps = DoubleStream.of(paintedToLowerScales).mapToInt(d -> (int) d).toArray();
+		LOG.debug("Downsample step size: {}", steps);
+		final var blocksModifiedByLabel = downsampleBlocks(
+				Views.extendValue(atSourceLevel, new UnsignedLongType(Label.INVALID)),
+				lowerResCanvas,
+				source.getGrid(targetDownsampleLevel),
+				paintedIntervalsAtLevel(paintedBlocksAtPaintedScale, initialPaintLevel, intervalAtPaintedScale, targetDownsampleLevel),
+				steps,
+				acceptOverSourceMasks[targetDownsampleLevel],
+				propagationExecutor);
+		for (Entry<Long, Set<Long>> entry : blocksModifiedByLabel.entrySet()) {
+			final TLongSet blocks = new TLongHashSet();
+			blocks.addAll(entry.getValue());
+			addAffectedBlocksForLabel(targetDownsampleLevel, entry.getKey(), blocks);
+		}
+		LOG.debug("Downsampled level {}", targetDownsampleLevel);
+	}
+
+	private void upsampleFromPaintedLevel(
+			final RandomAccessibleInterval<UnsignedLongType> mask,
+			final int initialPaintLevel,
+			final TLongSet paintedBlocksAtPaintedScale,
+			final Interval intervalAtPaintedScale,
+			final Predicate<Long> isPaintedForeground) {
+
+		for (int higherResLevel = initialPaintLevel - 1; higherResLevel >= 0; --higherResLevel) {
 
 			LOG.debug("Upsampling to higher resolution level={}", higherResLevel);
-			final TLongSet affectedBlocksAtHigherRes = this.scaleBlocksToLevel(paintedBlocksAtPaintedScale, paintedLevel, higherResLevel);
-			final double[] paintedToHigherScales = DataSource.getRelativeScales(this, 0, higherResLevel, paintedLevel);
-			final Interval intervalAtHigherRes = scaleIntervalToLevel(intervalAtPaintedScale, paintedLevel, higherResLevel);
+			final TLongSet affectedBlocksAtHigherRes = this.scaleBlocksToLevel(paintedBlocksAtPaintedScale, initialPaintLevel, higherResLevel);
+			final double[] paintedToHigherScales = DataSource.getRelativeScales(this, 0, higherResLevel, initialPaintLevel);
+            /* the lower res scale levels may be larger than the high res, especially when the data source is cropped
+            * at some s0 pixel interval, since we have to cover at least that in the lower res scale levels.
+            *
+            * Here we ensure when upsampling that we only propagate the part that is in the crop over the higher
+            * res crops. */
+            final Interval paintIntervalScaledToNextLevel = scaleIntervalToLevel(intervalAtPaintedScale, initialPaintLevel, higherResLevel);
+            final Interval intervalAtHigherRes = Intervals.intersect(source.getDataSource(0, higherResLevel), paintIntervalScaledToNextLevel);
 
 			// upsample
-			final CachedCellImg<UnsignedLongType, LongAccess> higherResCanvas = dataCanvases[higherResLevel];
-			final CellGrid highResGrid = higherResCanvas.getCellGrid();
+			final RandomAccessibleInterval<UnsignedLongType> higherResCanvas = canvasSliceAtCurrentMask(higherResLevel);
+			final CellGrid highResGrid = source.getGrid(higherResLevel);
 			final int[] blockSize = new int[highResGrid.numDimensions()];
 			highResGrid.cellDimensions(blockSize);
 
@@ -1310,8 +1565,8 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 				Arrays.setAll(minHighRes, d -> Math.min(cellPosHighRes[d] * blockSize[d], highResGrid.imgDimension(d) - 1));
 				Arrays.setAll(maxHighRes, d -> Math.min(minHighRes[d] + blockSize[d], highResGrid.imgDimension(d)) - 1);
 				Arrays.setAll(stopHighRes, d -> maxHighRes[d] + 1);
-				this.scalePositionToLevel(minHighRes, higherResLevel, paintedLevel, minPainted);
-				this.scalePositionToLevel(stopHighRes, higherResLevel, paintedLevel, maxPainted);
+				this.scalePositionToLevel(minHighRes, higherResLevel, initialPaintLevel, minPainted);
+				this.scalePositionToLevel(stopHighRes, higherResLevel, initialPaintLevel, maxPainted);
 				Arrays.setAll(minPainted, d -> Math.min(Math.max(minPainted[d], mask.min(d)), mask.max(d)));
 				Arrays.setAll(maxPainted, d -> Math.min(Math.max(maxPainted[d] - 1, mask.min(d)), mask.max(d)));
 
@@ -1359,17 +1614,34 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 					final RandomAccessibleInterval<RandomAccess<UnsignedLongType>> maskOverInterval = Views.interval(new BundleView<>(Views.raster(higherResMask)), interval);
 					final HashSet<Long> labels = new HashSet<>();
 
-					LoopBuilder.setImages(canvasAtHighResInterval, maskOverInterval)
-							.multiThreaded()
-							.forEachPixel((canvasRa, maskVal) -> {
-								final long maskLabel = maskVal.get().get();
-								if (maskLabel != Label.INVALID) {
-									canvasRa.get().set(maskLabel);
-									labels.add(maskLabel);
-								}
-							});
-					for (Long modifiedLabel : labels) {
-						this.affectedBlocksByLabel[higherResLevel].computeIfAbsent(modifiedLabel, key -> new TLongHashSet()).add(blockId);
+					final RandomAccessible<BoolType> acceptLabelMaskAtHighRes = acceptOverSourceMasks[higherResLevel];
+					if (acceptLabelMaskAtHighRes == null) {
+						LoopBuilder.setImages(canvasAtHighResInterval, maskOverInterval)
+								.multiThreaded()
+								.forEachPixel((canvasRa, maskVal) -> {
+									final long maskLabel = maskVal.get().get();
+									if (maskLabel != Label.INVALID) {
+										canvasRa.get().set(maskLabel);
+										labels.add(maskLabel);
+									}
+								});
+					} else {
+						final RandomAccessibleInterval<RandomAccess<BoolType>> acceptOverInterval = Views.interval(new BundleView<>(acceptLabelMaskAtHighRes), interval);
+						LoopBuilder.setImages(canvasAtHighResInterval, maskOverInterval, acceptOverInterval)
+								.multiThreaded()
+								.forEachPixel((canvasRa, maskVal, acceptVal) -> {
+									final long maskLabel = maskVal.get().get();
+									if (maskLabel != Label.INVALID && acceptVal.get().get()) {
+										canvasRa.get().set(maskLabel);
+										labels.add(maskLabel);
+									}
+								});
+					}
+					final long canvasBlockId = xyzToSourceBlock(blockId, higherResLevel);
+					synchronized (affectedBlocksByLabel) {
+						for (Long modifiedLabel : labels) {
+							this.affectedBlocksByLabel[higherResLevel].computeIfAbsent(modifiedLabel, key -> new TLongHashSet()).add(canvasBlockId);
+						}
 					}
 				}
 			}
@@ -1404,7 +1676,7 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 			final Interval interval) {
 
 		if (input instanceof AccessedBlocksRandomAccessible<?>) {
-			final var tracker = (AccessedBlocksRandomAccessible<?>)input;
+			final var tracker = (AccessedBlocksRandomAccessible<?>) input;
 			if (grid.equals(tracker.getGrid())) {
 				final long[] blocks = tracker.listBlocks();
 				LOG.debug("Got these blocks from tracker: {}", blocks);
@@ -1483,7 +1755,21 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 			final RandomAccessibleInterval<C> canvas,
 			final CellGrid grid,
 			final Interval paintedInterval,
-			final Predicate<Long> acceptAsPainted) {
+			final Predicate<Long> acceptAsPainted,
+			final ExecutorService threadPool) {
+
+		return paintAffectedPixels(relevantBlocks, mask, canvas, grid, paintedInterval, acceptAsPainted, null, threadPool);
+	}
+
+	public static <M extends BooleanType<M>, C extends IntegerType<C>> Map<Long, TLongHashSet> paintAffectedPixels(
+			final TLongSet relevantBlocks,
+			final SourceMask mask,
+			final RandomAccessibleInterval<C> canvas,
+			final CellGrid grid,
+			final Interval paintedInterval,
+			final Predicate<Long> acceptAsPainted,
+			final RandomAccessible<BoolType> acceptLabelMask,
+			final ExecutorService threadPool) {
 
 		final long[] currentMin = new long[grid.numDimensions()];
 		final long[] currentMax = new long[grid.numDimensions()];
@@ -1492,11 +1778,9 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 		final int[] blockSize = new int[grid.numDimensions()];
 		grid.cellDimensions(blockSize);
 
-		final AtomicReference<HashMap<Long, TLongHashSet>> labelToBlocks = new AtomicReference<>(new HashMap<>());
-
-		final ThreadFactory build = new ThreadFactoryBuilder().setNameFormat("paint-affected-pixels-%d").build();
-		final ExecutorService threadPool = Executors.newFixedThreadPool(Runtime.getRuntime().availableProcessors(), build);
-		final List<Future<?>> jobs = new ArrayList<>();
+		record BlockLabels(long blockId, Set<Long> labels) {
+		}
+		final List<Future<BlockLabels>> jobs = new ArrayList<>();
 		for (final TLongIterator blockIt = relevantBlocks.iterator(); blockIt.hasNext(); ) {
 			final long blockId = blockIt.next();
 			IntervalIndexer.indexToPosition(blockId, gridDimensions, gridPosition);
@@ -1515,29 +1799,28 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 				continue;
 			}
 
-			final Future<?> job = threadPool.submit(() -> {
+			final Future<BlockLabels> job = threadPool.submit(() -> {
 				LOG.trace("Painting affected pixels for: {} {} {}", blockId, currentMin, currentMax);
 				final IntervalView<C> canvasOverRestricted = Views.interval(canvas, restrictedInterval);
-				final var labelsForBlock = mask.applyMaskToCanvas(canvasOverRestricted, acceptAsPainted);
-				labelToBlocks.getAndUpdate(map -> {
-					final HashMap<Long, TLongHashSet> updatedMap = new HashMap<>(map);
-					for (Long label : labelsForBlock) {
-						updatedMap.computeIfAbsent(label, k -> new TLongHashSet()).add(blockId);
-					}
-					return updatedMap;
-				});
+				final Set<Long> labelsForBlock = mask.applyMaskToCanvas(canvasOverRestricted, acceptAsPainted, acceptLabelMask);
+				return new BlockLabels(blockId, labelsForBlock);
 			});
 			jobs.add(job);
 		}
-		for (Future<?> job : jobs) {
+
+		/* reduce single-threaded after the jobs are done, so that in-place adds are safe */
+		final HashMap<Long, TLongHashSet> labelToBlocks = new HashMap<>();
+		for (final Future<BlockLabels> job : jobs) {
+			final BlockLabels blockLabels;
 			try {
-				job.get();
+				blockLabels = job.get();
 			} catch (InterruptedException | ExecutionException e) {
 				throw new RuntimeException(e);
 			}
+			for (final Long label : blockLabels.labels())
+				labelToBlocks.computeIfAbsent(label, k -> new TLongHashSet()).add(blockLabels.blockId());
 		}
-		threadPool.shutdown();
-		return labelToBlocks.getAcquire();
+		return labelToBlocks;
 	}
 
 	/**
@@ -1657,7 +1940,7 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 					final CellLoader<UnsignedLongType> loader = img -> img.forEach(t -> t.set(Label.INVALID));
 					final DiskCachedCellImg<UnsignedLongType, ?> store = f.create(dimensions[level], loader, o);
 					final TmpVolatileHelpers.RaiWithInvalidate<VolatileUnsignedLongType> vstore = TmpVolatileHelpers.createVolatileCachedCellImgWithInvalidate((
-									DiskCachedCellImg)store,
+									DiskCachedCellImg) store,
 							queue,
 							new CacheHints(LoadingStrategy.VOLATILE, canvases.length - 1 - level, true));
 
@@ -1699,7 +1982,8 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 
 	public CellGrid getCellGrid(final int t, final int level) {
 
-		return ((AbstractCellImg<?, ?, ?, ?>)underlyingSource().getSource(t, level)).getCellGrid();
+		/* the source may be a sliced/embedded view, not a cell image; delegate to its stored 3D grid */
+		return underlyingSource().getGrid(level);
 	}
 
 	@Override
@@ -1768,8 +2052,10 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 			final int level) {
 
 		final CellLoader<UnsignedLongType> loader = img -> img.forEach(pixel -> pixel.set(Label.INVALID));
+		/* the uncropped extent, so a mask aligns with the canvas regardless of crop. This allows the crop
+		* to just move the valid paint region, rather than need to dictate the mask size.*/
 		return new DiskCachedCellImgFactory<>(new UnsignedLongType(Label.INVALID), maskOpts)
-				.create(source.getSource(0, level), loader);
+				.create(dimensions[level], loader);
 
 	}
 
@@ -1789,7 +2075,7 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 		final DiskCachedCellImg<UnsignedLongType, ?> store = createMaskStore(maskOpts, level);
 		final TmpVolatileHelpers.RaiWithInvalidate<VolatileUnsignedLongType> vstore =
 				TmpVolatileHelpers.createVolatileCachedCellImgWithInvalidate(
-						(CachedCellImg)store,
+						(CachedCellImg) store,
 						queue,
 						new CacheHints(LoadingStrategy.VOLATILE, 0, true));
 		return new Pair<>(store, vstore);
@@ -1807,7 +2093,7 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 		final DiskCachedCellImg<UnsignedLongType, ?> store = createMaskStore(maskOpts, imgDimensions, defaultValue);
 		final TmpVolatileHelpers.RaiWithInvalidate<VolatileUnsignedLongType> vstore =
 				TmpVolatileHelpers.createVolatileCachedCellImgWithInvalidate(
-						(CachedCellImg)store,
+						(CachedCellImg) store,
 						queue,
 						new CacheHints(LoadingStrategy.VOLATILE, 0, true));
 		return new Pair<>(store, vstore);
@@ -1822,6 +2108,7 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 		setAtMaskLevel(store, vstore, maskLevel, isPaintedForeground);
 		LOG.debug("Created mask at scale level {}", maskLevel);
 		setMaskScaleLevels(maskLevel);
+		setAcceptOverSourceMasks();
 	}
 
 	private void setMasks(
@@ -1833,6 +2120,14 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 		setAtMaskLevel(mask, vmask, maskLevel, acceptMask);
 		LOG.debug("Created mask at scale level {}", maskLevel);
 		setMaskScaleLevels(maskLevel);
+		setAcceptOverSourceMasks();
+	}
+
+	private void setAcceptOverSourceMasks() {
+
+		final IntFunction<RandomAccessible<BoolType>> factory = this.acceptOverSourceMaskFactory;
+		for (int level = 0; level < getNumMipmapLevels(); ++level)
+			this.acceptOverSourceMasks[level] = factory.apply(level);
 	}
 
 	private void setMaskScaleLevels(final int maskLevel) {
@@ -1873,10 +2168,10 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 				acceptLabel);
 
 		if (store instanceof AccessedBlocksRandomAccessible<?>) {
-			((AccessedBlocksRandomAccessible)store).clear();
+			((AccessedBlocksRandomAccessible) store).clear();
 		}
 		if (vstore instanceof AccessedBlocksRandomAccessible<?>) {
-			((AccessedBlocksRandomAccessible)vstore).clear();
+			((AccessedBlocksRandomAccessible) vstore).clear();
 		}
 	}
 
@@ -1916,11 +2211,11 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 
 	public Interval getCanvasInterval(final int level, final long label) {
 
-		final CellGrid cellGrid = getCellGrid(0, level);
+		final CellGrid cellGrid = getCanvasGrid(level);
 		final RandomAccess<Interval> cellIntervals = cellGrid.cellIntervals().randomAccess();
 		final TLongSet modifiedBlocks = getModifiedBlocks(level, label);
 		final long[] cellPos = new long[cellGrid.numDimensions()];
-		final Interval[] unionInterval = new Interval[]{new FinalInterval(0, 0, 0)};
+		final Interval[] unionInterval = new Interval[]{new FinalInterval(new long[cellGrid.numDimensions()], new long[cellGrid.numDimensions()])};
 		modifiedBlocks.forEach(block -> {
 			cellGrid.getCellGridPositionFlat(block, cellPos);
 			unionInterval[0] = Intervals.union(unionInterval[0], cellIntervals.setPositionAndGet(cellPos));
@@ -1937,7 +2232,7 @@ public class MaskedSource<D extends RealType<D>, T extends Type<T>> implements D
 	private int numContainedVoxels(final int targetLevel) {
 		// always compare to original level to get number of contained voxels.
 		final double[] resolution = DataSource.getRelativeScales(this, 0, 0, targetLevel);
-		return (int)Math.ceil(resolution[0] * resolution[1] * resolution[2]);
+		return (int) Math.ceil(resolution[0] * resolution[1] * resolution[2]);
 	}
 
 }

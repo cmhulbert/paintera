@@ -30,22 +30,28 @@ abstract class AsyncCacheWithLoader<K : Any, V>(
 	}
 
 	override fun get(key: K): V = runBlocking {
-		/* We clear here because the logic is that if we have to actually get the
-		* value from the loader, then it's likely that prior optimistic calls to [::load]
+		/** We clear here because the logic is that if we have to actually get the
+		* value from the loader, then it's likely that prior optimistic calls to [load]
 		* are probably no longer valid. clear them from the job queue.  */
 		request(key, clear = true).await()
 	}
 
-	open fun request(key: K, clear : Boolean = false): Deferred<V> = runBlocking {
+	open fun request(key: K, clear : Boolean = false): Deferred<V> = request(key, clear) {
+		loaderScope.async { loader(it) }
+	}
+
+	/** request a Deferred value for [key]; If the key already has a Deferred value, return it,
+     *  otherwise, run [generateValue] */
+	protected fun request(key: K, clear: Boolean, generateValue: (K) -> Deferred<V>): Deferred<V> = runBlocking {
 		cache.get(key) {
 			LOG.trace { "cache miss, trigger new loader request for $key" }
 			if (clear)
 				cancelUnfinishedRequests()
-			loaderScope.async { loader(key) }
+			generateValue(key)
 		}.invalidateOnException(key)
 	}
 
-	private fun Deferred<V>.invalidateOnException(key: K) : Deferred<V> {
+	protected fun Deferred<V>.invalidateOnException(key: K) : Deferred<V> {
 		invokeOnCompletion { cause ->
 			cause?.let { cache.invalidate(key) }
 		}
@@ -54,7 +60,7 @@ abstract class AsyncCacheWithLoader<K : Any, V>(
 
 	open fun load(key: K) : Job {
 		/*check invalidate an existing value if it has finished exceptionally */
-		cache.getIfPresent(key)?.invalidateOnException(key)
+		val ignore = cache.getIfPresent(key)?.invalidateOnException(key)
 		/* If it's already in the cache, return it */
 		cache.getIfPresent(key)?.let { return it }
 		/* otherwise, trigger a new non-blocking request */

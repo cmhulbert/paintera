@@ -10,7 +10,7 @@ import org.janelia.saalfeldlab.samlink.encode.EncoderResult
 import org.janelia.saalfeldlab.bdv.fx.viewer.render.RenderUnitState
 import io.github.oshai.kotlinlogging.KotlinLogging
 import javafx.application.Platform
-import javafx.beans.Observable
+import javafx.beans.InvalidationListener
 import javafx.beans.property.SimpleBooleanProperty
 import javafx.beans.property.SimpleObjectProperty
 import javafx.beans.property.SimpleStringProperty
@@ -29,18 +29,21 @@ import javafx.scene.shape.Circle
 import javafx.scene.shape.Rectangle
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.javafx.asFlow
 import net.imglib2.FinalInterval
 import net.imglib2.Interval
 import net.imglib2.RandomAccessibleInterval
+import net.imglib2.RealPoint
 import net.imglib2.algorithm.labeling.ConnectedComponents
 import net.imglib2.algorithm.labeling.ConnectedComponents.StructuringElement
 import net.imglib2.histogram.Real1dBinMapper
 import net.imglib2.img.array.ArrayImgs
-import net.imglib2.interpolation.randomaccess.NLinearInterpolatorFactory
+import net.imglib2.interpolation.randomaccess.ClampingNLinearInterpolatorFactory
 import net.imglib2.loops.LoopBuilder
 import net.imglib2.realtransform.*
 import net.imglib2.type.logic.NativeBoolType
-import net.imglib2.type.numeric.integer.IntType
+import net.imglib2.type.numeric.NumericType
 import net.imglib2.type.numeric.integer.UnsignedLongType
 import net.imglib2.type.numeric.real.FloatType
 import net.imglib2.type.volatiles.VolatileFloatType
@@ -69,15 +72,17 @@ import org.janelia.saalfeldlab.paintera.Paintera
 import org.janelia.saalfeldlab.paintera.Style
 import org.janelia.saalfeldlab.paintera.StyleGroup
 import org.janelia.saalfeldlab.paintera.addStyleClass
+import org.janelia.saalfeldlab.paintera.ai.ImageRenderer.calculateTargetScreenScaleFactor
 import org.janelia.saalfeldlab.paintera.ai.ImageRenderer.renderState
 import org.janelia.saalfeldlab.paintera.ai.SamEncoder
-import org.janelia.saalfeldlab.paintera.ai.sam.MAX_DIM_TARGET
+import org.janelia.saalfeldlab.paintera.ai.sam.MultipleChoicePrompt
 import org.janelia.saalfeldlab.paintera.ai.sam.SamPredictor
 import org.janelia.saalfeldlab.paintera.composition.ARGBCompositeAlphaAdd
 import org.janelia.saalfeldlab.paintera.control.actions.PaintActionType
 import org.janelia.saalfeldlab.paintera.control.modes.NavigationControlMode.waitForEvent
 import org.janelia.saalfeldlab.paintera.control.modes.PaintLabelMode
 import org.janelia.saalfeldlab.paintera.control.modes.ToolMode
+import org.janelia.saalfeldlab.paintera.control.modes.viewerToRenderPoint
 import org.janelia.saalfeldlab.paintera.control.paint.ViewerMask
 import org.janelia.saalfeldlab.paintera.control.paint.ViewerMask.Companion.createViewerMask
 import org.janelia.saalfeldlab.paintera.control.tools.REQUIRES_ACTIVE_VIEWER
@@ -108,7 +113,6 @@ import kotlin.collections.forEach
 import kotlin.collections.indexOfFirst
 import kotlin.collections.indexOfLast
 import kotlin.collections.listOf
-import kotlin.collections.max
 import kotlin.collections.minusAssign
 import kotlin.collections.mutableListOf
 import kotlin.collections.plusAssign
@@ -128,7 +132,7 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 	override val keyTrigger = SEGMENT_ANYTHING__TOGGLE_MODE
 
 	internal var currentLabelToPaint: Long = Label.INVALID
-	private val isLabelValid get() = currentLabelToPaint != Label.INVALID
+	private val isLabelValid get() = currentLabelToPaint != Label.INVALID && statePaintContext?.isLocked(currentLabelToPaint) != true
 
 	private val primaryClickLabelProperty = SimpleObjectProperty<SamPointLabel>(null)
 	private var primaryClickLabel: SamPointLabel? by primaryClickLabelProperty.nullable()
@@ -141,7 +145,7 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 
 	override val statusProperty = SimpleStringProperty()
 
-	private val selectedIdListener: (obs: Observable) -> Unit = {
+	private val selectedIdListener = InvalidationListener {
 		statePaintContext?.selectedIds?.lastSelection?.let { currentLabelToPaint = it }
 	}
 
@@ -217,15 +221,19 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 
 	private var screenScale = Double.NaN
 
-    private val promptChannel = Channel<Pair<SamPrompt, Boolean>>(1)
+	private class PredictionRequest(val prompt: SamPrompt, val estimateThreshold: Boolean) {
+		val result = CompletableDeferred<SamTaskInfo?>()
+	}
 
-	private var currentPredictionRequest: Pair<SamPrompt, Boolean>? = null
-		set(value) = runBlocking {
-            promptChannel.tryReceive() /* capacity 1, so this will always either do nothing, or empty the channel */
-			value?.let { (request, _) ->
-                promptChannel.send(value)
+    private val promptChannel = Channel<PredictionRequest>(Channel.CONFLATED) { it.result.cancel() }
+
+	private var currentPredictionRequest: PredictionRequest? = null
+		set(value) {
+            promptChannel.tryReceive().getOrNull()?.result?.cancel()
+			value?.let { request ->
+                promptChannel.trySend(request)
 				if (!temporaryPrompt)
-					request.drawPrompt()
+					request.prompt.drawPrompt()
 			}
 			field = value
 		}
@@ -236,31 +244,29 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 
 	override fun activate() {
 		mode?.apply {
-			actionBar.showGroup(actionBar.modeActionsGroup, false)
-			actionBar.showGroup(actionBar.modeToolsGroup, false)
+			InvokeOnJavaFXApplicationThread { showModeToolBarGroups(false) }
 		}
 		super.activate()
 		(mode as? PaintLabelMode)?.apply {
-			disableUnfocusedViewers()
+			InvokeOnJavaFXApplicationThread { disableUnfocusedViewers() }
 		}
 		primaryClickLabel = null
 		initializeSam()
 		/* Trigger initial prediction request when activating the tool */
 		setViewer?.takeIf { requestOnActivate }?.let { viewer ->
 			statusProperty.set("Predicting...")
-			val x = viewer.mouseXProperty.get().toLong()
-			val y = viewer.mouseYProperty.get().toLong()
+			val x = viewer.mouseXProperty.get()
+			val y = viewer.mouseYProperty.get()
 			LOG.trace { "initial prediction at viewer ($x, $y), screenScale=$screenScale" }
 			temporaryPrompt = true
-			val points = listOf(PointPrompt((x * screenScale).toFloat(), (y * screenScale).toFloat(), SamPointLabel.FOREGROUND))
-			requestPrediction(points)
+			val (renderX, renderY) = renderState.viewerToRenderPoint(x, y)
+			requestPrediction(listOf(PointPrompt(renderX, renderY, SamPointLabel.FOREGROUND)))
 		}
 	}
 
 	override fun deactivate() {
 		mode?.apply {
-			actionBar.showGroup(actionBar.modeActionsGroup, true)
-			actionBar.showGroup(actionBar.modeToolsGroup, true)
+			InvokeOnJavaFXApplicationThread { showModeToolBarGroups(true) }
 		}
 		cleanup()
 		(mode as? PaintLabelMode)?.enableAllViewers()
@@ -273,10 +279,10 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 		setCurrentLabelToSelection()
 		statePaintContext?.selectedIds?.apply { addListener(selectedIdListener) }
 		setViewer = activeViewer //TODO Caleb: We should try not to use the viewer directly
-		screenScale = renderUnitState?.calculateTargetScreenScaleFactor() ?: calculateTargetScreenScaleFactor(setViewer!!)
 		statusProperty.set("Preparing SAM")
 		paintera.baseView.disabledPropertyBindings[this] = isBusyProperty
 		renderState = renderUnitState ?: activeViewer!!.renderState(excludeActiveSource = true)
+		screenScale = renderState.encoderScreenScale()
 		LOG.trace { "initializeSam" }
 		encodeRequest = SamEncoder.cache.request(renderState)
 	}
@@ -285,7 +291,7 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 		clearPromptDrawings()
 		currentLabelToPaint = Label.INVALID
 		predictionJob.cancel()
-        promptChannel.tryReceive() /*clear the channel if not empty */
+        promptChannel.tryReceive().getOrNull()?.result?.cancel()
 		if (unwrapResult) {
 			if (!maskProvided) {
 				maskedSource?.resetMasks()
@@ -294,6 +300,7 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 			}
 		}
 		InvokeOnJavaFXApplicationThread { setViewer?.children?.removeIf { SAM_POINT.style in it.styleClass } }
+		statePaintContext?.selectedIds?.removeListener(selectedIdListener)
 		paintera.baseView.disabledPropertyBindings -= this
         lastPrediction?.maskInterval?.let { currentViewerMask?.viewerMask?.requestRepaint(it) }
 		viewerMask = null
@@ -331,7 +338,7 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
                         val prediction = currentPrediction!!.decodeResult.run {
                             val morph2D = Morph2D(bestMask, FloatArray(bestMask.size), maskSize to maskSize)
                             val centreFilteredLogits = morph2D.centre( 5 to 5).output
-                            currentPrediction!!.raiFromResult(centreFilteredLogits)
+                            currentPrediction!!.raiInDecodeSpace(centreFilteredLogits)
                         }
 
                         val viewerMask = currentViewerMask!!.viewerMask
@@ -369,7 +376,7 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
                         val globalInterval = predictionToGlobal.estimateBounds(prediction3D).smallestContainingInterval
                         val predictionInGlobal = prediction3D
                             .extendBorder()
-                            .interpolate(NLinearInterpolatorFactory())
+                            .interpolate(ClampingNLinearInterpolatorFactory())
                             .affineReal(predictionToGlobal)
                             .raster()
                             .interval(globalInterval)
@@ -401,7 +408,7 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 						}
 						val increment = (thresholdBounds.max - thresholdBounds.min) / 100.0
 						threshold += delta * increment
-						currentPredictionRequest?.first?.let {
+						currentPredictionRequest?.prompt?.let {
 							requestPrediction(it, false)
 						}
 					}
@@ -417,13 +424,8 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 						clearPromptDrawings()
 						temporaryPrompt = true
 
-						requestPrediction(listOf(
-							PointPrompt(
-								(it!!.x * screenScale).toFloat(),
-								(it.y * screenScale).toFloat(),
-								SamPointLabel.FOREGROUND
-							)
-						))
+						val (x, y) = renderState.viewerToRenderPoint(it!!.x, it.y)
+						requestPrediction(listOf(PointPrompt(x, y, SamPointLabel.FOREGROUND)))
 					}
 				}
 
@@ -463,7 +465,8 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 							/* If no event, triggered via button, wait for click before continuing */
 							(it ?: viewerMask!!.viewer.waitForEvent<MouseEvent>(MOUSE_CLICKED))?.let { event ->
 								val label = primaryClickLabel ?: SamPointLabel.FOREGROUND
-								val points = currentPredictionRequest?.first.addPoints(PointPrompt((event.x * screenScale).toFloat(), (event.y * screenScale).toFloat(), label))
+								val (x, y) = renderState.viewerToRenderPoint(event.x, event.y)
+								val points = currentPredictionRequest?.prompt.addPoints(PointPrompt(x, y, label))
 								temporaryPrompt = false
 								requestPrediction(points)
 							}
@@ -493,8 +496,8 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 
 							/* If no event, triggered via button, wait for click before continuing */
 							(it ?: viewerMask!!.viewer.waitForEvent<MouseEvent>(MOUSE_CLICKED))?.let { event ->
-								val points = currentPredictionRequest?.first.addPoints(PointPrompt((event.x * screenScale).toFloat(), (event.y * screenScale).toFloat(),
-									SamPointLabel.BACKGROUND))
+								val (x, y) = renderState.viewerToRenderPoint(event.x, event.y)
+								val points = currentPredictionRequest?.prompt.addPoints(PointPrompt(x, y, SamPointLabel.BACKGROUND))
 								temporaryPrompt = false
 								requestPrediction(points)
 							}
@@ -503,7 +506,7 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 				}.also { primaryClickToggleExcludeAction = it }
 
 				KEY_PRESSED(SEGMENT_ANYTHING__RESET_PROMPT) {
-					createToolNode = { apply { addStyleClass(Style.RESET_ICON) } }
+					createToolNode = { apply { addStyleClass(Style.RESET_ICON, Style.IGNORE_DISABLE) } }
 					onAction {
 						resetPromptAndPrediction()
 						primaryClickLabel = null
@@ -514,7 +517,7 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 
 				KEY_PRESSED(SEGMENT_ANYTHING__ACCEPT_SEGMENTATION) {
 					name = "apply last segmentation result to canvas"
-					createToolNode = { apply { addStyleClass(Style.ACCEPT_ICON) } }
+					createToolNode = { apply { addStyleClass(Style.ACCEPT_ICON, Style.IGNORE_DISABLE) } }
 					verify(" label is not valid ") { isLabelValid }
 					onAction {
 						lastPrediction ?: return@onAction
@@ -575,7 +578,7 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 							}
 							onAction {
 								threshold = it!!.value.toDouble()
-								currentPredictionRequest?.first?.let {
+								currentPredictionRequest?.prompt?.let {
 									requestPrediction(it, false)
 								}
 							}
@@ -593,7 +596,7 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 							}
 							onAction {
 								threshold = thresholdBounds.min + (thresholdBounds.max - thresholdBounds.min) * it!!.value.toDouble()
-								currentPredictionRequest?.first?.let {
+								currentPredictionRequest?.prompt?.let {
 									requestPrediction(it, false)
 								}
 							}
@@ -611,20 +614,13 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 	}
 
 	internal fun DragActionSet.requestBoxPromptPrediction(mouse: MouseEvent) {
-		val (width, height) = activeViewer?.run { width to height } ?: return
-		val scale = if (!screenScale.isNaN()) screenScale else return
+		if (screenScale.isNaN())
+			return
 
-        val xInBounds = mouse.x.coerceIn(0.0, width - 1.0)
-        val yInBounds = mouse.y.coerceIn(0.0, height - 1.0)
-
-		val (minX, maxX) = (if (startX < mouse.x) startX to xInBounds else xInBounds to startX)
-		val (minY, maxY) = (if (startY < mouse.y) startY to yInBounds else yInBounds to startY)
-
-		val x1 = (minX * scale).toFloat()
-		val y1 = (minY * scale).toFloat()
-		val x2 = (maxX * scale).toFloat()
-		val y2 = (maxY * scale).toFloat()
-		val prompt = setBoxPrompt( x1, y1, x2, y2)
+		/* viewerToRenderPoint clamps each corner to the rendered image */
+		val (x1, y1) = renderState.viewerToRenderPoint(min(startX, mouse.x), min(startY, mouse.y))
+		val (x2, y2) = renderState.viewerToRenderPoint(max(startX, mouse.x), max(startY, mouse.y))
+		val prompt = setBoxPrompt(x1, y1, x2, y2)
 		temporaryPrompt = false
 		requestPrediction(prompt)
 	}
@@ -661,7 +657,7 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 	}
 
 	fun setBoxPrompt(x1 : Float, y1 : Float, x2: Float, y2 : Float): SamPrompt {
-		val prompt = currentPredictionRequest?.first.removePoints(removeBox = true)
+		val prompt = currentPredictionRequest?.prompt.removePoints(removeBox = true)
 		prompt.prompts += BoxPrompt(x1, y1, x2, y2)
 		return prompt
 	}
@@ -679,7 +675,7 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 					MOUSE_CLICKED {
 						onAction {
 							children -= this@apply
-							requestPrediction(currentPredictionRequest?.first.removePoints(point))
+							requestPrediction(currentPredictionRequest?.prompt.removePoints(point))
 						}
 					}
 				}.also { installActionSet(it) }
@@ -789,6 +785,11 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 	open fun applyPrediction() {
 		lastPrediction?.submitPrediction()
 		clearPromptDrawings()
+		/*
+		 * the prediction job paints into the mask captured when the job started; that mask was
+		 * just applied and detached, so cancel and let the next request restart with a fresh mask
+		 */
+		predictionJob.cancel()
 	}
 
 	private fun SamTaskInfo.submitPrediction() {
@@ -835,21 +836,32 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 		}
 	}
 
-	fun requestPrediction(prompt: SamPrompt, estimateThreshold: Boolean = true) {
+	/**
+     * request a Prediction, and provide a [Deferred] over the result to act on.
+     *
+     * Deferred will complete when the prediction is available. If canceled, Deferred will cancel;
+     * If prediction returns an empty image, Deferred will return [null]
+     */
+	fun requestPrediction(prompt: SamPrompt, estimateThreshold: Boolean = true): Deferred<SamTaskInfo?> {
 		if (prompt.prompts.isEmpty())
 			temporaryPrompt = true
 
 		if (!predictionJob.isActive) {
 			startPredictionJob()
 		}
-		currentPredictionRequest = prompt to estimateThreshold
+		val request = PredictionRequest(prompt, estimateThreshold)
+		currentPredictionRequest = request
+
+		val onJobEnd = predictionJob.invokeOnCompletion { request.result.cancel() }
+		request.result.invokeOnCompletion { onJobEnd.dispose() }
+		return request.result
 	}
 
-	open fun requestPrediction(promptPoints: List<PointPrompt>, estimateThreshold: Boolean = true) {
+	open fun requestPrediction(promptPoints: List<PointPrompt>, estimateThreshold: Boolean = true): Deferred<SamTaskInfo?> {
 		val prompt = SamPrompt().run {
 			addPoints(*(promptPoints.toTypedArray()))
 		}
-		requestPrediction(prompt, estimateThreshold)
+		return requestPrediction(prompt, estimateThreshold)
 	}
 
 	enum class MaskPriority {
@@ -876,7 +888,6 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 				switchTool(defaultTool)
 			}
 		}
-		SAM_TASK_SCOPE = CoroutineScope(Dispatchers.IO + Job())
 	}
 
 	protected open var currentDisplay = false
@@ -887,6 +898,9 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
             SamPredictor(it)
 			}.getOrElse { exception ->
 				isBusy = false
+
+                if (exception is CancellationException && currentCoroutineContext().isActive)
+                    LOG.warn(exception) { "embedding request cancelled while the SAM tool is active" }
 
                 when (exception) {
                 is InterruptedException if !currentCoroutineContext().isActive -> null
@@ -916,31 +930,31 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
         val dims = prediction.dimensionsAsLongArray()
         val thresholdImg = ArrayImgs.booleans(*dims)
         val thresholdCursor = thresholdImg
-					.extendValue(Float.NEGATIVE_INFINITY)
-            .interval(prediction)
-            .cursor()
-        val predictionMaskCursor = prediction
-                    .extendValue(Float.NEGATIVE_INFINITY)
-            .interval(prediction)
-                    .localizingCursor()
+			.extendValue(Float.NEGATIVE_INFINITY)
+			.interval(prediction)
+			.cursor()
+		val predictionMaskCursor = prediction
+			.extendValue(Float.NEGATIVE_INFINITY)
+			.interval(prediction)
+			.localizingCursor()
 
-        val minPoint = longArrayOf(Long.MAX_VALUE, Long.MAX_VALUE)
-        val maxPoint = longArrayOf(Long.MIN_VALUE, Long.MIN_VALUE)
-				var noneAccepted = true
-				while (thresholdCursor.hasNext()) {
-					val predictionValue = predictionMaskCursor.next().get()
-					val thresholdValue = predictionValue >= threshold
-					thresholdCursor.next().set(thresholdValue)
-					if (thresholdValue) {
-						noneAccepted = false
-						val pos = predictionMaskCursor.positionAsLongArray()
-						minPoint[0] = min(minPoint[0], pos[0])
-						minPoint[1] = min(minPoint[1], pos[1])
+		val minPoint = longArrayOf(Long.MAX_VALUE, Long.MAX_VALUE)
+		val maxPoint = longArrayOf(Long.MIN_VALUE, Long.MIN_VALUE)
+		var noneAccepted = true
+		while (thresholdCursor.hasNext()) {
+			val predictionValue = predictionMaskCursor.next().get()
+			val thresholdValue = predictionValue >= threshold
+			thresholdCursor.next().set(thresholdValue)
+			if (thresholdValue) {
+				noneAccepted = false
+				val pos = predictionMaskCursor.positionAsLongArray()
+				minPoint[0] = min(minPoint[0], pos[0])
+				minPoint[1] = min(minPoint[1], pos[1])
 
-						maxPoint[0] = max(maxPoint[0], pos[0])
-						maxPoint[1] = max(maxPoint[1], pos[1])
-					}
-				}
+				maxPoint[0] = max(maxPoint[0], pos[0])
+				maxPoint[1] = max(maxPoint[1], pos[1])
+			}
+		}
 
         if (noneAccepted)
             return null
@@ -997,7 +1011,7 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
                         val minPos = longArrayOf(topLeft.x.toLong(), topLeft.y.toLong())
                         val maxPos = longArrayOf(bottomRight.x.toLong(), bottomRight.y.toLong())
                         val boxInterval = FinalInterval(minPos, maxPos)
-                val thresholdCursor = thresholdPrediction.interval(boxInterval).cursor()
+                        val thresholdCursor = thresholdPrediction.interval(boxInterval).cursor()
                         val componentsCursor = connectedComponents.interval(boxInterval).cursor()
                         while (thresholdCursor.hasNext()) {
                             val meetsThreshold = thresholdCursor.next()
@@ -1015,34 +1029,32 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
                 }
 
 
-    protected data class AlignedViewAndTransform(
-        val viewerInterval: IntervalView<NativeBoolType>,
+    protected data class AlignedViewAndTransform<T>(
+        val viewerInterval: IntervalView<T>,
         val transform: AffineTransform2D
     )
 
-    protected fun alignImageToViewer(
-        predictedMask: RandomAccessibleInterval<NativeBoolType>,
+    protected fun <T : NumericType<T>> alignImageToViewer(
+        predictedMask: RandomAccessibleInterval<T>,
         viewerMask: ViewerMask
-    ): AlignedViewAndTransform {
+    ): AlignedViewAndTransform<T> {
 
         val (width, height) = predictedMask.dimensionsAsLongArray()
                 val predictionToViewerScale = Scale2D(setViewer!!.width / width, setViewer!!.height / height)
                 val halfPixelOffset = Translation2D(.5, .5)
         val screenOriginMaskOffset = viewerMask.displayPointToMask(0, 0, currentDisplay)
-        val viewerTranslation = Translation2D(*screenOriginMaskOffset.positionAsDoubleArray())
+        val viewerTranslation = Translation2D(*screenOriginMaskOffset.positionAsDoubleArray().take(2).toDoubleArray())
         val predictionToViewerTransform = AffineTransform2D()
             .concatenate(viewerTranslation)
             .concatenate(predictionToViewerScale)
                         .concatenate(halfPixelOffset)
 
         val alignedView = predictedMask
-            .convertRAI(IntType()) { src, tgt -> tgt.set(if (src.get()) 1000 else -1000) }
             .extendBorder()
             .interpolateNearestNeighbor()
-                    .affineReal(predictionToViewerTransform)
-                    .addDimension()
-                    .raster()
-            .convert(NativeBoolType()) { src, tgt -> tgt.set(src.get() > 0) }
+            .affineReal(predictionToViewerTransform)
+            .addDimension()
+            .raster()
             .interval(viewerMask.viewerImg)
 
 
@@ -1087,8 +1099,7 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 
     private fun startPredictionJob() {
         val maskSource = maskedSource ?: return
-        val overlay = viewerMask?.let { currentViewerMask }
-        val paintMask = overlay?.viewerMask ?: return
+
 
         // clear the last prediction, so errors here aren't hidden by the last successful prediction
         lastPrediction = null
@@ -1097,59 +1108,77 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 
             val predictor = getSamPredictor() ?: return@launch
 
-            while (predictionJob.isActive) {
+            /* We need the mask to not be busy before we try and generate a prediction. Wait here if needed */
+	        @OptIn(ExperimentalCoroutinesApi::class)
+	        maskSource.isApplyingMaskProperty().asFlow().first { !it }
+	        val overlay = viewerMask?.let { currentViewerMask }
+	        val paintMask = overlay?.viewerMask ?: return@launch
 
-                val (prompt, estimateThreshold) = promptChannel.receive()
-                ensureActive()
+	        while (isActive) {
 
-                val prediction = currentPrediction
-                    ?.takeUnless { estimateThreshold }
-                    ?: predictor.predict(prompt)
-                currentPrediction = prediction
-                val predictionLabel = currentLabelToPaint
+                val request = promptChannel.receive()
+                try {
+                    ensureActive()
+                    var prompt = request.prompt
+                    val estimateThreshold = request.estimateThreshold
 
-                val predictionImage = prediction.decodeResult.run {
-                    val morph2D = Morph2D(bestMask, FloatArray(bestMask.size), maskSize to maskSize)
-                    val centreFilteredLogits = morph2D.centre( 5 to 5).output
-                    prediction.raiFromResult(centreFilteredLogits)
-			}
+                    val prediction = currentPrediction
+                        ?.takeUnless { estimateThreshold }
+                        ?: predictor.predict(prompt)
+                    ensureActive()
 
-                val promptInDecodedSpace = prompt.scaleToDecodeOutput(prediction.encodeResult, prediction.decodeResult)
+                    prompt = (prompt as? MultipleChoicePrompt)?.preferredPrompt ?: prompt
+                    currentPrediction = prediction
+                    val predictionLabel = currentLabelToPaint
 
-                if (estimateThreshold)
-                    updateThresholdEstimate(promptInDecodedSpace, predictionImage)
+                    val (decodeSpacePrediction, promptSpacePrediction) = prediction.decodeResult.run {
+                        val morph2D = Morph2D(bestMask, FloatArray(bestMask.size), maskSize to maskSize)
+                        val centreFilteredLogits = morph2D.centre(5 to 5).output
+                        prediction.raiInDecodeSpace(centreFilteredLogits) to prediction.raiInPromptSpace(centreFilteredLogits)
+                    }
 
-                val previousInterval = lastPrediction?.maskInterval
-                val previousRepaintInterval = previousInterval?.extendBy(1.0)?.smallestContainingInterval
+                    val promptInDecodedSpace = prompt.scaleToDecodeOutput(prediction.encodeResult, prediction.decodeResult)
 
-                val (binaryPredictionMask, predictionInterval2D) = thresholdPrediction(predictionImage) ?: let {
-                    paintMask.requestRepaint(previousRepaintInterval)
-                    lastPrediction = null
-                    continue
-		}
+                    if (estimateThreshold)
+                        updateThresholdEstimate(promptInDecodedSpace, decodeSpacePrediction)
 
-                val selectedComponentMask =
-                    selectConnectedComponents(binaryPredictionMask, promptInDecodedSpace) ?: continue
+                    val previousInterval = lastPrediction?.maskInterval
+                    val previousRepaintInterval = previousInterval?.extendBy(1.0)?.smallestContainingInterval
 
-                val (alignedComponentMask, predictionToViewerTransform) = alignImageToViewer(
-                    selectedComponentMask,
-                    paintMask
-                )
+                    val (binaryPredictionMask, predictionInterval2D) = thresholdPrediction(promptSpacePrediction) ?: let {
+                        paintMask.requestRepaint(previousRepaintInterval)
+                        lastPrediction = null
+                        request.result.complete(null)
+                        continue
+                    }
 
-                overlayPredictionOnViewerMask(alignedComponentMask, overlay, predictionLabel)
+                    val selectedComponentMask =
+                        selectConnectedComponents(binaryPredictionMask, prompt) ?: continue
 
-                val predictionInterval3D = Intervals.addDimension(predictionInterval2D, 0, 0)
-                val predictionIntervalInViewerSpace =
-                    predictionToViewerTransform.estimateBounds(predictionInterval3D).smallestContainingInterval
+                    val (alignedComponentMask, predictionToViewerTransform) = alignImageToViewer(
+                        selectedComponentMask,
+                        paintMask
+                    )
 
-                paintMask.requestRepaint(predictionIntervalInViewerSpace union previousRepaintInterval)
-                val encodedImage = predictor.encodeResult
-                lastPrediction = SamTaskInfo(
-                    maskSource,
-                    predictionIntervalInViewerSpace,
-                    encodedImage,
-                    prompt
-                )
+                    overlayPredictionOnViewerMask(alignedComponentMask, overlay, predictionLabel)
+
+                    val predictionInterval3D = Intervals.addDimension(predictionInterval2D, 0, 0)
+                    val predictionIntervalInViewerSpace =
+                        predictionToViewerTransform.estimateBounds(predictionInterval3D).smallestContainingInterval
+
+                    paintMask.requestRepaint(predictionIntervalInViewerSpace union previousRepaintInterval)
+                    val encodedImage = predictor.encodeResult
+                    lastPrediction = SamTaskInfo(
+                        maskSource,
+                        predictionIntervalInViewerSpace,
+                        encodedImage,
+                        prompt
+                    )
+                    request.result.complete(lastPrediction)
+                } catch (e: Throwable) {
+                    request.result.completeExceptionally(e)
+                    throw e
+                }
             }
         }
     }
@@ -1164,7 +1193,65 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
         val estimateOverBox =
             if (onlyBoxPoints) intervalOfBox(points)
             else null
-        setBestEstimatedThreshold(estimateOverBox, prediction)
+        /* filter the threshold estimate based on the rendered source space; restrict to the box region if present */
+        val inSourceFilter = sourceSpaceFilter(prediction, estimateOverBox)
+		setBestEstimatedThreshold(estimateOverBox, prediction, inSourceFilter)
+	}
+
+	/**
+	 * Boolean filter image in prediction space. Useful for filtering out non-source values from threshold estimation.
+	 * If this isn't done, the threshold estimate is thrown off by the background pixels. In this case background refers
+	 * to the background of the rendered image, not the background within the rendered source(s).
+	 *
+	 * @param prediction prediction image to align to filter to
+	 * @param interval subset to only compute the filter over that sub-region of [prediction] instead
+	 * of the entire prediction, avoiding redundant work when the estimate is already restricted to a box.
+	 *
+	 * @return the filter image, positioned to align with [prediction], or null when filtering is unnecessary; that is,
+	 *  when every pixel is in-source (nothing to exclude) or no pixel is in-source (nothing to keep). A null return
+	 *  signals downstream to skip filtering.
+	 */
+	private fun sourceSpaceFilter(
+		prediction: RandomAccessibleInterval<FloatType>,
+		interval: Interval? = null
+	): RandomAccessibleInterval<NativeBoolType>? {
+		/* only cover the region the estimate will actually histogram (the box, if any), not the whole prediction */
+		val region = interval?.intersect(prediction)?.takeUnless { Intervals.isEmpty(it) } ?: prediction
+		val offset = region.minAsLongArray()
+
+		val decodeToViewerScale = renderState.width.toDouble() / prediction.dimension(0)
+		val sources = renderState.sources.map { sac ->
+			val sourceToGlobal = AffineTransform3D().also { sac.spimSource.getSourceTransform(renderState.timepoint, 0, it) }
+			sourceToGlobal to sac.spimSource.getSource(renderState.timepoint, 0).asRealInterval.extendBy(0.5)
+		}
+
+		val coverage = ArrayImgs.booleans(*region.dimensionsAsLongArray())
+		val viewerPoint = RealPoint(3)
+		val globalPoint = RealPoint(3)
+		val sourcePoint = RealPoint(3)
+		var anyCovered = false
+		var allCovered = true
+		val cursor = coverage.localizingCursor()
+		val position = DoubleArray(3)
+		while (cursor.hasNext()) {
+			cursor.fwd()
+			/* cursor is local to the region; shift by the region offset to get the absolute prediction coordinate */
+			position[0] = (offset[0] + cursor.getLongPosition(0)) * decodeToViewerScale
+			position[1] = (offset[1] + cursor.getLongPosition(1)) * decodeToViewerScale
+			viewerPoint.setPosition(position)
+			renderState.transform.applyInverse(globalPoint, viewerPoint)
+			val covered = sources.any { (sourceToGlobal, sourceInterval) ->
+				sourceToGlobal.applyInverse(sourcePoint, globalPoint)
+				Intervals.contains(sourceInterval, sourcePoint)
+			}
+			if (covered)
+				anyCovered = true
+			else
+				allCovered = false
+			cursor.get().set(covered)
+		}
+		/* position the filter at the region so it aligns with the matching sub-interval of the prediction */
+		return coverage.translate(*offset).takeIf { anyCovered && !allCovered }
 	}
 
 	private fun intervalOfBox(points: List<PointPrompt>): FinalInterval? {
@@ -1178,7 +1265,11 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 	}
 
 
-    private fun setBestEstimatedThreshold(interval: Interval? = null, prediction: RandomAccessibleInterval<FloatType>) {
+    private fun setBestEstimatedThreshold(
+		interval: Interval? = null,
+	    prediction: RandomAccessibleInterval<FloatType>,
+	    filter: RandomAccessibleInterval<NativeBoolType>? = null
+	) {
 		/* [-40..30] seems from testing like a reasonable range to include the vast majority of
 		*  prediction values, excluding perhaps some extreme outliers (which imo is desirable) */
 		val binMapper = Real1dBinMapper<FloatType>(-40.0, 30.0, 256, false)
@@ -1189,12 +1280,24 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 		}
 
         val predictionRAI = threshPredictInterval?.let { prediction.interval(it) } ?: prediction
-		LoopBuilder.setImages(predictionRAI)
-			.forEachPixel {
-				val binIdx = binMapper.map(it).toInt()
-				if (binIdx != -1)
-					histogram[binIdx]++
-			}
+		if (filter != null) {
+			val sourcePredictionIntersectionRai = threshPredictInterval?.let { filter.interval(it) } ?: filter
+			LoopBuilder.setImages(predictionRAI, sourcePredictionIntersectionRai)
+				.forEachPixel { predictionValue, inSource ->
+					if (inSource.get()) {
+						val binIdx = binMapper.map(predictionValue).toInt()
+						if (binIdx != -1)
+							histogram[binIdx]++
+					}
+				}
+		} else {
+			LoopBuilder.setImages(predictionRAI)
+				.forEachPixel {
+					val binIdx = binMapper.map(it).toInt()
+					if (binIdx != -1)
+						histogram[binIdx]++
+				}
+		}
 
 
 		val binVar = FloatType()
@@ -1247,35 +1350,15 @@ open class SamTool(activeSourceStateProperty: SimpleObjectProperty<SourceState<*
 
 		private val LOG = KotlinLogging.logger { }
 
-		private var SAM_TASK_SCOPE = CoroutineScope(Dispatchers.IO + Job())
+		private val SAM_TASK_SCOPE = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
 
-		private fun calculateTargetScreenScaleFactor(viewer: ViewerPanelFX): Double {
-			val highestScreenScale = viewer.renderUnit.screenScalesProperty.get().max()
-			return calculateTargetScreenScaleFactor(viewer.width, viewer.height, highestScreenScale)
-		}
-
-		private fun RenderUnitState.calculateTargetScreenScaleFactor(): Double {
-			val maxScreenScale = paintera.properties.screenScalesConfig.screenScalesProperty().get().scalesCopy.max()
-			return calculateTargetScreenScaleFactor(width.toDouble(), height.toDouble(), maxScreenScale)
-		}
-
-		/**
-		 * Calculates the target screen scale factor based on the highest screen scale and the viewer's dimensions.
-		 * The resulting scale factor will always be the smallest of either:
-		 *  1. the highest explicitly specified factor, or
-		 *  2. [SamPredictor.MAX_DIM_TARGET] / `max(width, height)`
-		 *
-		 *  This means if the `scaleFactor * maxEdge` is less than [SamPredictor.MAX_DIM_TARGET] it will be used,
-		 *  but if the `scaleFactor * maxEdge` is still larger than [SamPredictor.MAX_DIM_TARGET], then a more
-		 *  aggressive scale factor will be returned. See [SamPredictor.MAX_DIM_TARGET] for more information.
-		 *
-		 * @return The calculated scale factor.
-		 */
-		private fun calculateTargetScreenScaleFactor(width: Double, height: Double, highestScreenScale: Double): Double {
-			val maxEdge = max(ceil(width * highestScreenScale), ceil(height * highestScreenScale))
-			return min(highestScreenScale, MAX_DIM_TARGET / maxEdge)
-		}
+		/* the same scale the encoder renders at; prompts must be in that image's pixel space */
+		private fun RenderUnitState.encoderScreenScale() = calculateTargetScreenScaleFactor(
+			SamEncoder.cache.embeddingRequester.imageSize.toDouble(),
+			width.toDouble(),
+			height.toDouble()
+		)
 
 
 		data class SamTaskInfo(val maskedSource: MaskedSource<*, *>, val maskInterval: Interval, val encodedImage: EncoderResult, val samPrompt: SamPrompt)

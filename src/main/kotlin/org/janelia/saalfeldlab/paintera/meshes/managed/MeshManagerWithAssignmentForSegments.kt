@@ -1,10 +1,10 @@
 package org.janelia.saalfeldlab.paintera.meshes.managed
 
+import gnu.trove.set.TLongSet
 import gnu.trove.set.hash.TLongHashSet
 import io.github.oshai.kotlinlogging.KotlinLogging
 import javafx.beans.property.SimpleObjectProperty
 import javafx.beans.value.ObservableValue
-import javafx.collections.FXCollections
 import javafx.scene.paint.Color
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -21,11 +21,13 @@ import org.janelia.saalfeldlab.labels.blocks.LabelBlockLookupKey
 import org.janelia.saalfeldlab.paintera.control.selection.SelectedSegments
 import org.janelia.saalfeldlab.paintera.data.DataSource
 import org.janelia.saalfeldlab.paintera.data.mask.MaskedSource
+import org.janelia.saalfeldlab.paintera.data.toXyzBlocks
 import org.janelia.saalfeldlab.paintera.id.IdService
 import org.janelia.saalfeldlab.paintera.meshes.*
 import org.janelia.saalfeldlab.paintera.meshes.cache.SegmentMaskGenerators
 import org.janelia.saalfeldlab.paintera.meshes.cache.SegmentMeshCacheLoader
 import org.janelia.saalfeldlab.paintera.state.label.FragmentLabelMeshCacheKey
+import org.janelia.saalfeldlab.fx.util.InvokeOnJavaFXApplicationThread
 import org.janelia.saalfeldlab.paintera.stream.AbstractHighlightingARGBStream
 import org.janelia.saalfeldlab.paintera.viewer3d.ViewFrustum
 import org.janelia.saalfeldlab.util.Colors
@@ -39,6 +41,12 @@ import kotlin.math.min
 
 private typealias Segments = TLongHashSet
 private typealias Fragments = TLongHashSet
+
+/**
+ * The renderer is 3D, so a block list must be too. An nD block belongs to the scene only if it covers the slice the
+ * source is currently showing; one from another timepoint or channel is dropped rather than projected onto this one.
+ */
+private fun Array<Interval>.toRenderedBlocks(source: DataSource<*, *>): List<Interval> = asList().toXyzBlocks(source)
 
 /**
  * @author Philipp Hanslovsky
@@ -60,7 +68,7 @@ class MeshManagerWithAssignmentForSegments(
 		val intervals = mutableSetOf<HashWrapper<Interval>>()
 		val fragments = selectedSegments.assignment.getFragments(segment)
 		fragments.forEach { id ->
-			labelBlockLookup.read(level, id).map { HashWrapper.interval(it) }.let { intervals.addAll(it) }
+			labelBlockLookup.read(level, id).toRenderedBlocks(source).map { HashWrapper.interval(it) }.let { intervals.addAll(it) }
 			true
 		}
 		intervals.map { it.data }.toTypedArray()
@@ -75,13 +83,14 @@ class MeshManagerWithAssignmentForSegments(
 
 	private class RelevantBindingsAndProperties(private val key: Long, private val stream: AbstractHighlightingARGBStream) {
 		val colorProperty = SimpleObjectProperty(calculateColor())
-		private val colorUpdater = stream.subscribe { colorProperty.value = calculateColor() }
+
+		fun updateColor() {
+			colorProperty.set(calculateColor())
+		}
 
 		private fun calculateColor(): Color = Colors.toColor(stream.argb(key) or 0xFF000000.toInt())
-		fun release() = colorUpdater.unsubscribe()
 	}
 
-	private val updateExecutors = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 	private var currentTask: Job? = null
 
 	// setMeshesCompleted is only visible to enclosing manager if
@@ -93,12 +102,22 @@ class MeshManagerWithAssignmentForSegments(
 	}
 
 	private val segmentFragmentBiMap = ConcurrentHashMap<Long, Fragments>()
-	private val relevantBindingsAndPropertiesMap = FXCollections.synchronizedObservableMap(FXCollections.observableHashMap<Long, RelevantBindingsAndProperties>())
+	private val relevantBindingsAndPropertiesMap = ConcurrentHashMap<Long, RelevantBindingsAndProperties>()
+
+	init {
+		/* one listener for all meshes: a binding per mesh adds a listener to the stream that removes itself once
+		 * it is garbage collected, which shrinks the stream's listener list while it is being notified */
+		argbStream.addListener {
+			InvokeOnJavaFXApplicationThread {
+				relevantBindingsAndPropertiesMap.values.forEach { it.updateColor() }
+			}
+		}
+	}
 
 	@Synchronized
 	override fun releaseMeshState(key: Long, state: MeshGenerator.State) {
 		segmentFragmentBiMap.remove(key)
-		relevantBindingsAndPropertiesMap.remove(key)?.release()
+		relevantBindingsAndPropertiesMap.remove(key)
 		super.releaseMeshState(key, state)
 	}
 
@@ -208,27 +227,57 @@ class MeshManagerWithAssignmentForSegments(
 
 	@Synchronized
 	override fun removeMesh(key: Long) {
+		forgetSegment(key)
 		super.removeMesh(key)
 		meshUpdateObservable.meshUpdateCompleted()
 	}
 
 	@Synchronized
 	override fun removeMeshes(keys: Iterable<Long>) {
+		keys.forEach { forgetSegment(it) }
 		super.removeMeshes(keys)
 		meshUpdateObservable.meshUpdateCompleted()
 	}
 
 	@Synchronized
 	override fun removeAllMeshes() {
+		segmentFragmentBiMap.clear()
+		relevantBindingsAndPropertiesMap.clear()
 		super.removeAllMeshes()
 		meshUpdateObservable.meshUpdateCompleted()
 	}
+
+	/** Remove the key from the relevant maps. Useful for cleanup of deferred mesh keys, since
+	 * they do not need to clear the mesh state (they never were generated) but do need to have their
+	 * segment cache info cleared. */
+	private fun forgetSegment(key: Long) {
+		segmentFragmentBiMap.remove(key)
+		relevantBindingsAndPropertiesMap.remove(key)
+	}
+
+	/**
+	 * update the meshes without invalidating the valid mesh cache keys
+	 */
+	fun updateScene() = manager.replaceAllMeshes()
 
 	override fun refreshMeshes() {
 		super.removeAllMeshes()
 		if (labelBlockLookup is Invalidate<*>) labelBlockLookup.invalidateAll()
 		if (getMeshFor is Invalidate<*>) getMeshFor.invalidateAll()
 		setMeshesToSelection()
+	}
+
+	/* meshes are keyed by segment, so map the fragments through the assignment first */
+	fun refreshMeshes(fragments: TLongSet) {
+		if (fragments.isEmpty)
+			return
+
+		val segments = mutableSetOf<Long>()
+		fragments.forEach { fragment ->
+			segments += selectedSegments.assignment.getSegment(fragment)
+			true
+		}
+		super.refreshMeshes(segments)
 	}
 
 	companion object {
@@ -309,7 +358,7 @@ class MeshManagerWithAssignmentForSegments(
 			}
 
 			private fun affectedBlocksForLabel(source: MaskedSource<*, *>, level: Int, id: Long): Array<Interval> {
-				val grid = source.getCellGrid(0, level)
+				val grid = source.getCanvasGrid(level)
 				val imgDim = grid.imgDimensions
 				val blockSize = IntArray(imgDim.size) { grid.cellDimension(it) }
 				LOG.debug("Getting blocks at level={} for id={}", level, id)
@@ -344,7 +393,7 @@ class MeshManagerWithAssignmentForSegments(
 		val intervals = mutableSetOf<HashWrapper<Interval>>()
 		val fragments = key.fragments
 		fragments.forEach { id ->
-			labelBlockLookup.read(level, id).map { HashWrapper.interval(it) }.let { intervals.addAll(it) }
+			labelBlockLookup.read(level, id).toRenderedBlocks(source).map { HashWrapper.interval(it) }.let { intervals.addAll(it) }
 			true
 		}
 		intervals.map { it.data }.toTypedArray()
@@ -361,7 +410,8 @@ class MeshManagerWithAssignmentForSegments(
 					key.smoothingIterations(),
 					key.minLabelRatio(),
 					key.overlap(),
-					key.interval
+					key.sourceInterval,
+					key.xyzInterval
 				)
 			)
 		}

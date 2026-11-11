@@ -3,6 +3,7 @@ package org.janelia.saalfeldlab.paintera.data;
 import bdv.viewer.Interpolation;
 import bdv.viewer.Source;
 import net.imglib2.RandomAccessibleInterval;
+import net.imglib2.RealInterval;
 import net.imglib2.RealRandomAccessible;
 import net.imglib2.cache.Invalidate;
 import net.imglib2.img.cell.AbstractCellImg;
@@ -10,7 +11,9 @@ import net.imglib2.img.cell.CellGrid;
 import net.imglib2.realtransform.AffineTransform3D;
 import net.imglib2.realtransform.Scale3D;
 import net.imglib2.util.Intervals;
+import org.janelia.saalfeldlab.util.fx.Transforms;
 
+import javax.annotation.Nullable;
 import java.util.Arrays;
 import java.util.stream.IntStream;
 
@@ -49,8 +52,9 @@ public interface DataSource<D, T> extends Source<T>, Invalidate<Long> {
 	 * @param t           Extract relative scale at this time points
 	 * @param level       source level
 	 * @param targetLevel target level
-	 * @return ratio of diagonals of transforms at levels {@code targetLevel} and {@code level} for {@code source} at time {@code t}:
-	 * scale[targetLevel] / scale[level]
+	 * @return per-axis scale at level {@code targetLevel} relative to {@code level} for {@code source} at time
+	 * {@code t}: scale[targetLevel] / scale[level]. Ratios within a small tolerance of an integer are snapped to it,
+	 * so callers may cast to {@code int}.
 	 */
 	static double[] getRelativeScales(
 			final Source<?> source,
@@ -58,10 +62,13 @@ public interface DataSource<D, T> extends Source<T>, Invalidate<Long> {
 			final int level,
 			final int targetLevel) {
 
-		final double[] scale = getScale(source, t, level);
-		final double[] targetScale = getScale(source, t, targetLevel);
-		Arrays.setAll(targetScale, d -> targetScale[d] / scale[d]);
-		return targetScale;
+		final AffineTransform3D transform = new AffineTransform3D();
+		source.getSourceTransform(t, level, transform);
+
+		final AffineTransform3D targetTransform = new AffineTransform3D();
+		source.getSourceTransform(t, targetLevel, targetTransform);
+
+		return Transforms.relativeScale(transform, targetTransform);
 	}
 
 	/**
@@ -93,6 +100,16 @@ public interface DataSource<D, T> extends Source<T>, Invalidate<Long> {
 				.range(0, getNumMipmapLevels())
 				.mapToObj(this::getGrid)
 				.toArray(CellGrid[]::new);
+	}
+
+	/** For a virtual cropped data source, return the bounds of the crop interval at `level` as a RealInterval.
+     * This should perfectly align with the highest resolution crop interval, to be used to intersect
+     * low-res intervals that otherwise would extend past the highest res crop interval due to pixel size.
+     * <p>
+     * [null] if DataSource is not virtually cropped. */
+	default @Nullable RealInterval getCropInterval(final int level) {
+
+		return null;
 	}
 
 	default CellGrid getGrid(int level) {

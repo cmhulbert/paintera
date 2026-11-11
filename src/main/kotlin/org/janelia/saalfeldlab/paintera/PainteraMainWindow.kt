@@ -21,6 +21,7 @@ import org.janelia.saalfeldlab.fx.ortho.OrthoViewerOptions
 import org.janelia.saalfeldlab.fx.util.InvokeOnJavaFXApplicationThread
 import org.janelia.saalfeldlab.paintera.PainteraBaseKeys.NAMED_COMBINATIONS
 import org.janelia.saalfeldlab.paintera.Version.VERSION_STRING
+import org.janelia.saalfeldlab.paintera.ai.SamEncoder
 import org.janelia.saalfeldlab.paintera.config.ScreenScalesConfig
 import org.janelia.saalfeldlab.paintera.config.input.KeyAndMouseConfig
 import org.janelia.saalfeldlab.paintera.control.modes.ControlMode
@@ -103,11 +104,14 @@ class PainteraMainWindow(val gateway: PainteraGateway = PainteraGateway()) {
 			{ projectDirectory.actualDirectory.absolutePath },
 			{ indexToState[it] })
 		val gson = builder.create()
-		val json = projectDirectory.actualDirectory.toURI()
+		Paintera.n5Factory.options {
+			it.gsonBuilder(builder)
+		}
+		Paintera.n5Factory.clear()
+		val json = projectDirectory.actualDirectory.canonicalPath
 			.let { Paintera.n5Factory.openReader(it.toString()).getAttribute("/", PAINTERA_KEY, JsonElement::class.java) }
 			?.takeIf { it.isJsonObject }
 			?.asJsonObject
-		Paintera.n5Factory.gsonBuilder(builder)
 		deserialize(json, gson, indexToState)
 		arguments.convertDeprecatedDatasets.let {
 			if (it.wereAnyConverted.value)
@@ -255,12 +259,12 @@ class PainteraMainWindow(val gateway: PainteraGateway = PainteraGateway()) {
 		keyTracker.installInto(stage)
 		projectDirectory.addListener { pd -> stage.title = if (pd.directory == null) NAME else "$NAME ${pd.directory.absolutePath.homeToTilde()}" }
 		stage.icons.addAll(
-			Image("/icon-16.png"),
-			Image("/icon-32.png"),
-			Image("/icon-48.png"),
-			Image("/icon-64.png"),
-			Image("/icon-96.png"),
-			Image("/icon-128.png")
+			Image("icons/logo/icon-16.png"),
+			Image("icons/logo/icon-32.png"),
+			Image("icons/logo/icon-48.png"),
+			Image("icons/logo/icon-64.png"),
+			Image("icons/logo/icon-96.png"),
+			Image("icons/logo/icon-128.png")
 		)
 		stage.fullScreenExitKeyProperty().bind(NAMED_COMBINATIONS[PainteraBaseKeys.TOGGLE_FULL_SCREEN]!!.primaryCombinationProperty)
 
@@ -310,6 +314,7 @@ class PainteraMainWindow(val gateway: PainteraGateway = PainteraGateway()) {
 		LOG.debug("Quitting!")
 		baseView.stop()
 		projectDirectory.close()
+		SamEncoder.shutdown()
 		Platform.exit()
 		if (DeviceManager.closeDevices()) {
 			/* due to a bug (https://bugs.openjdk.org/browse/JDK-8232862) when MIDI devices are opened, the thread

@@ -55,6 +55,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
 import java.util.function.IntFunction;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 
 /**
@@ -240,6 +241,9 @@ public class MeshGeneratorJobManager<T> {
 
 	private final GetMeshFor<T> getMeshes;
 
+	/** Lifts a 3D renderer block back to the slice it is being rendered at; identity for a 3D source. */
+	private final UnaryOperator<Interval> toSourceInterval;
+
 	private final ExecutorService managers;
 
 	private final HashPriorityQueueBasedTaskExecutor<MeshWorkerPriority> workers;
@@ -275,6 +279,7 @@ public class MeshGeneratorJobManager<T> {
 			final MeshViewUpdateQueue<T> meshViewUpdateQueue,
 			final GetBlockListFor<T> getBlockLists,
 			final GetMeshFor<T> getMeshes,
+			final UnaryOperator<Interval> toSourceInterval,
 			final IntFunction<AffineTransform3D> unshiftedWorldTransforms,
 			final ExecutorService managers,
 			final HashPriorityQueueBasedTaskExecutor<MeshWorkerPriority> workers,
@@ -286,6 +291,7 @@ public class MeshGeneratorJobManager<T> {
 		this.meshViewUpdateQueue = meshViewUpdateQueue;
 		this.getBlockLists = getBlockLists;
 		this.getMeshes = getMeshes;
+		this.toSourceInterval = toSourceInterval;
 		this.unshiftedWorldTransforms = unshiftedWorldTransforms;
 		this.managers = managers;
 		this.workers = workers;
@@ -324,10 +330,17 @@ public class MeshGeneratorJobManager<T> {
 		}
 	}
 
+	boolean isInterrupted() {
+
+		return isInterrupted.get();
+	}
+
 	public void interrupt() {
 
 		if (isInterrupted.getAndSet(true))
 			return;
+
+		meshViewUpdateQueue.removeAllFor(this);
 
 		managers.submit(withErrorPrinting(() ->
 		{
@@ -393,11 +406,14 @@ public class MeshGeneratorJobManager<T> {
 			for (final Entry<ShapeKey<T>, StatefulBlockTreeNode<ShapeKey<T>>> entry : blockTree.nodes.entrySet()) {
 				final ShapeKey<T> key = entry.getKey();
 				final StatefulBlockTreeNode<ShapeKey<T>> treeNode = entry.getValue();
-				if (treeNode.state == BlockTreeNodeState.RENDERED && meshViewUpdateQueue.contains(key)) {
+				/* the queue is shared by all managers.
+				 * we can only update priority on keys owned by this generator */
+				final boolean queuedByThisManager = meshViewUpdateQueue.getManagerFor(key) == this;
+				if (treeNode.state == BlockTreeNodeState.RENDERED && queuedByThisManager) {
 					final MeshWorkerPriority newPriority = new MeshWorkerPriority(treeNode.distanceFromCamera, key.scaleIndex());
 					meshViewUpdateQueue.updatePriority(key, newPriority);
 				} else {
-					assert !meshViewUpdateQueue.contains(key) :
+					assert !queuedByThisManager :
 							"Block that is in the " + treeNode.state + " state is not supposed to be in the FX queue: " + key;
 				}
 			}
@@ -490,18 +506,16 @@ public class MeshGeneratorJobManager<T> {
 			try {
 				verticesAndNormals = getMeshes.getMeshFor(key);
 			} catch (final Exception e) {
-				LOG.debug("Was not able to retrieve mesh for key {}: {}", key, e);
+				LOG.debug("Was not able to retrieve mesh for key {}", key, e);
 				synchronized (this) {
 					if (isTaskCanceled.getAsBoolean()) {
 						// Task has been interrupted
 						assert workers.isShutdown() || !tasks.containsKey(key) || tasks.get(key).tag != tag :
 								"Task has been interrupted but it still exists in the tasks collection of size " + tasks.size() + ": " + key;
 					} else {
-						// Terminated because of an error
-						e.printStackTrace();
+						LOG.error("Error during mesh generation: {}", key, e);
 						if (tasks.containsKey(key) && tasks.get(key).tag == tag) {
 							tasks.remove(key);
-							System.out.println("Early termination of task " + key);
 						}
 					}
 				}
@@ -587,6 +601,7 @@ public class MeshGeneratorJobManager<T> {
 				final MeshWorkerPriority priority = tasks.get(key).priority;
 
 				meshViewUpdateQueue.addToQueue(
+						this,
 						key,
 						change.getValueAdded(),
 						meshesAndBlocksGroups,
@@ -805,7 +820,6 @@ public class MeshGeneratorJobManager<T> {
 		for (final Entry<BlockTreeFlatKey, ShapeKey<T>> entry : mapping.entrySet()) {
 			final BlockTreeNode<BlockTreeFlatKey> sceneTreeNode = sceneUpdateParameters.sceneBlockTree.nodes.get(entry.getKey());
 			final ShapeKey<T> parentKey = mapping.get(sceneTreeNode.parentKey);
-			assert sceneUpdateParameters.sceneBlockTree.isRoot(entry.getKey()) == (parentKey == null);
 			final Set<ShapeKey<T>> children = sceneTreeNode.children.stream().map(mapping::get).filter(Objects::nonNull).collect(Collectors.toSet());
 			final BlockTreeNode<ShapeKey<T>> treeNode = new BlockTreeNode<>(parentKey, children, sceneTreeNode.distanceFromCamera);
 			requestedBlockTree.nodes.put(entry.getValue(), treeNode);
@@ -1025,6 +1039,7 @@ public class MeshGeneratorJobManager<T> {
 				sceneUpdateParameters.smoothingIterations,
 				sceneUpdateParameters.minLabelRatio,
 				sceneUpdateParameters.overlap,
+				new FinalInterval(toSourceInterval.apply(blockInterval)),
 				new FinalInterval(blockInterval)
 		);
 	}
@@ -1063,7 +1078,7 @@ public class MeshGeneratorJobManager<T> {
 
 	private Node createBlockShape(final ShapeKey<T> key) {
 
-		final Interval keyInterval = key.interval();
+		final Interval keyInterval = key.xyzInterval();
 		final double[] worldMin = new double[3], worldMax = new double[3];
 		//noinspection Convert2MethodRef
 		Arrays.setAll(worldMin, d -> keyInterval.min(d));

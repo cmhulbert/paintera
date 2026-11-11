@@ -1,8 +1,7 @@
 package org.janelia.saalfeldlab.paintera.control.actions.paint.morph.smooth
 
-import com.google.common.util.concurrent.AtomicDouble
+import java.util.concurrent.atomic.AtomicInteger
 import javafx.event.Event
-import javafx.util.Subscription
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.coroutineScope
@@ -22,9 +21,9 @@ import org.janelia.saalfeldlab.fx.actions.Action
 import org.janelia.saalfeldlab.fx.extensions.LazyForeignValue
 import org.janelia.saalfeldlab.fx.extensions.lazyVar
 import org.janelia.saalfeldlab.fx.extensions.nonnull
-import org.janelia.saalfeldlab.fx.extensions.subscribe
 import org.janelia.saalfeldlab.paintera.control.actions.paint.morph.*
 import org.janelia.saalfeldlab.paintera.control.actions.state.ViewerAndPaintableSourceActionState
+import org.janelia.saalfeldlab.paintera.data.mask.SourceMask
 import org.janelia.saalfeldlab.paintera.state.label.ConnectomicsLabelState
 import org.janelia.saalfeldlab.paintera.util.IntervalHelpers.Companion.extendBy
 import org.janelia.saalfeldlab.paintera.util.IntervalHelpers.Companion.smallestContainingInterval
@@ -66,37 +65,26 @@ internal open class SmoothLabelState<D, T>(delegate: SmoothLabelModel = SmoothLa
         action.verify("Mask is in Use") { !this@SmoothLabelState.maskedSource.isMaskInUseBinding().get() }
     }
 
-    fun progressStatusSubscription(): Subscription = let {
-
-        val applyingMaskProperty = maskedSource.isApplyingMaskProperty()
-        listOf(progressProperty, applyingMaskProperty).subscribe {
-            val progress = progressProperty.get()
-            val applying = applyingMaskProperty.get()
-
-            statusProperty.value = when {
-                progress == 0.0 -> Status.Empty
-                progress == 1.0 -> Status.Done
-                applying -> Status.Applying
-                progress > 0.0 && progress < 1.0 -> SmoothStatus.Smoothing
-                else -> Status.Empty
-            }
-        }
-    }
-
     @set:Synchronized
     @get:Synchronized
     private var currentSmoothedCellImg: SmoothedCellImage? = null
 
+    /* the last computed preview mask, kept alive so the preview toggle can hide/show it without
+     * recomputing. `previewMaskValid` is cleared when a parameter changes while preview is off, so the
+     * next enable recomputes instead of showing a stale result. */
+    internal var previewMask: SourceMask? = null
+    internal var previewMaskValid: Boolean = false
+
     @Synchronized
     fun getSmoothedCellImage(
         labelsToSmooth: LongArray,
-        blocksWithLabels: Set<Interval>,
+        xyzBlocksWithLabels: Set<Interval>,
         cellDimensions: IntArray? = null
     ): SmoothedCellImage {
 
-        return reuseSmoothedImage(labelsToSmooth, blocksWithLabels, cellDimensions) ?: setSmoothedImage(
+        return reuseSmoothedImage(labelsToSmooth, xyzBlocksWithLabels, cellDimensions) ?: setSmoothedImage(
             labelsToSmooth,
-            blocksWithLabels,
+            xyzBlocksWithLabels,
             cellDimensions
         )
     }
@@ -104,7 +92,7 @@ internal open class SmoothLabelState<D, T>(delegate: SmoothLabelModel = SmoothLa
     @Synchronized
     private fun setSmoothedImage(
         labels: LongArray,
-        blocksWithLabels: Set<Interval>,
+        xyzBlocksWithLabels: Set<Interval>,
         cellDimensions: IntArray? = null
     ): SmoothedCellImage {
         return SmoothedCellImage.createSmoothedCellImage(
@@ -116,7 +104,7 @@ internal open class SmoothLabelState<D, T>(delegate: SmoothLabelModel = SmoothLa
             infillStrategyProperty::get,
             replacementLabelProperty::get,
             gaussianThresholdProperty::get,
-            blocksWithLabels,
+            xyzBlocksWithLabels,
             cellDimensions
         ).also {
             currentSmoothedCellImg = it
@@ -126,7 +114,7 @@ internal open class SmoothLabelState<D, T>(delegate: SmoothLabelModel = SmoothLa
     @Synchronized
     private fun reuseSmoothedImage(
         labelsToSmooth: LongArray,
-        blocksWithLabel: Set<Interval>,
+        xyzBlocksWithLabel: Set<Interval>,
         cellDimensions: IntArray? = null
     ): SmoothedCellImage? {
         /*If we specify the desired dimensions, and the existing one doesn't match, then we can't reuse*/
@@ -143,7 +131,7 @@ internal open class SmoothLabelState<D, T>(delegate: SmoothLabelModel = SmoothLa
 
         return currentSmoothedCellImg?.invalidatedImageOrNull(
             labelsToSmooth,
-            blocksWithLabel,
+            xyzBlocksWithLabel,
             kernelSizeProperty.get().toDouble(),
             infillStrategyProperty.get(),
             replacementLabelProperty.get(),
@@ -166,31 +154,48 @@ internal open class SmoothLabelState<D, T>(delegate: SmoothLabelModel = SmoothLa
             cellDimensions
         }
         val labelsToSmooth = getSelectedLabels()
-        val blocksWithLabel = blocksForLabels(scaleLevel, labelsToSmooth)
-        val smoothedCellImage = getSmoothedCellImage(labelsToSmooth, blocksWithLabel, cellDims)
+        val xyzBlocksWithLabel = xyzBlocksForLabels(scaleLevel, labelsToSmooth)
 
-        if (update >= UpdateSignal.Full)
+        val viewerIntervals = if (preview) viewerIntervalsInSourceSpace() else emptySet<Interval>()
+        val intervalsWithLabel = if (preview) {
+            xyzBlocksWithLabel.flatMap { labelBlock ->
+                viewerIntervals.mapNotNull { viewerInterval ->
+                    viewerInterval.intersect(labelBlock).takeIf { it.isNotEmpty() }
+                }
+            }.toSet()
+        } else
+            xyzBlocksWithLabel
+
+        val smoothedCellImage = getSmoothedCellImage(labelsToSmooth, xyzBlocksWithLabel, cellDims)
+
+        if (update >= UpdateSignal.Full) {
+            setStatus(SmoothStatus.Smoothing)
             SmoothLabel.submitUI {
                 /* The listener only resets to zero if going backward, so do this first */
                 progress = 0.0
                 /* Just to show the operation has started */
                 progress = .05
             }
+        }
 
 
-        val intervalsWithLabel = if (preview) {
-            val viewerIntervals = viewerIntervalsInSourceSpace()
-            blocksWithLabel.flatMap { labelBlock ->
-                viewerIntervals.mapNotNull { viewerInterval ->
-                    viewerInterval.intersect(labelBlock).takeIf { it.isNotEmpty() }
+        val kernelPadding = smoothedCellImage.kernelSizePadding
+        val intervalsToProcess = if (preview)
+            /* Extend the in-plane region by the kernel for the expand ring, then clip back to the visible
+             * slabs. This drops the ±kernel OUTPUT slices perpendicular to each view (never displayed); the
+             * kernel-radius INPUT context is still read per output cell internally by PaddedCell. */
+            intervalsWithLabel.flatMap { region ->
+                viewerIntervals.mapNotNull { slab ->
+                    region.extendBy(*kernelPadding).intersect(slab).takeIf { it.isNotEmpty() }
                 }
             }.toSet()
-        } else
-            blocksWithLabel
+        else
+            intervalsWithLabel.mapTo(mutableSetOf()) { it.extendBy(*kernelPadding) }
 
-
-        val intervalsToProcess =
-            intervalsWithLabel.mapTo(mutableSetOf()) { it.extendBy(*smoothedCellImage.kernelSizePadding) }
+        /* a preview mask hidden by a prior toggle-off would otherwise leak when we recompute */
+        previewMask?.takeIf { it !== maskedSource.currentMask }?.shutdown?.run()
+        previewMask = null
+        previewMaskValid = false
 
         val mask = newSourceMask()
         val processInterval: suspend CoroutineScope.(RealInterval) -> Flow<Int> = { slice ->
@@ -211,31 +216,41 @@ internal open class SmoothLabelState<D, T>(delegate: SmoothLabelModel = SmoothLa
             }
         }
 
-        val localProgress = AtomicDouble(.1)
+        val totalUnits = intervalsToProcess.size
+        val completedUnits = AtomicInteger(0)
 
         coroutineScope {
             launch {
-                val increment = (.99 - .1) / intervalsToProcess.size
                 for (interval in intervalsToProcess) {
                     launch {
-                        var approachTotal = 0.0
-                        processInterval(interval).collect { _ ->
-                            if (update >= UpdateSignal.Full) {
-                                val addProgress = (increment - approachTotal) * .25
-                                approachTotal += addProgress
-                                localProgress.updateAndGet { (it + addProgress).coerceAtMost(1.0) }
-                                SmoothLabel.submitUI { progress = localProgress.get() }
-                            }
+                        processInterval(interval).collect { }
+                        if (update >= UpdateSignal.Full) {
+                            val done = completedUnits.incrementAndGet()
+                            SmoothLabel.submitUI { progress = .05 + .94 * (done.toDouble() / totalUnits) }
                         }
                     }
                 }
             }.invokeOnCompletion { cause ->
+                cause?.let { mask.shutdown?.run() }
                 if (cause != null || update >= UpdateSignal.Full)
                     requestRepaintOverIntervals()
                 if (cause == null) {
                     maskedSource.resetMasks()
-                    maskedSource.setMask(mask) { it >= 0 }
-                    requestRepaintOverIntervals(intervalsToProcess.map { it.smallestContainingInterval })
+                    if (update == UpdateSignal.Finish) {
+                        /* apply path: the mask must be current so applyMaskOverIntervals can write it */
+                        maskedSource.setMask(mask) { it >= 0 }
+                        requestRepaintOverIntervals(intervalsToProcess.map { it.smallestContainingInterval })
+                    } else {
+                        /* preview: always compute, but only display the result when the toggle is on */
+                        if (previewProperty.get()) {
+                            maskedSource.setMask(mask) { it >= 0 }
+                            requestRepaintOverIntervals(intervalsToProcess.map { it.smallestContainingInterval })
+                        } else {
+                            requestRepaintOverIntervals()
+                        }
+                        previewMask = mask
+                        previewMaskValid = true
+                    }
                 }
                 val finalProgress = when (cause) {
                     null -> 1.0
@@ -243,6 +258,9 @@ internal open class SmoothLabelState<D, T>(delegate: SmoothLabelModel = SmoothLa
                     else -> throw cause
                 }
                 SmoothLabel.submitUI { progress = finalProgress }
+                /* the computed mask is now displayed; Ready means it can be applied. the Finish apply path
+                 * advances this to Applying/Done in SmoothLabel.startSmoothTask's completion handler */
+                setStatus(if (cause == null) Status.Ready else Status.Empty)
             }
         }
 

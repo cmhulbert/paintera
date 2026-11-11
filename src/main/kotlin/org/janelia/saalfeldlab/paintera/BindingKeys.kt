@@ -55,11 +55,13 @@ object PainteraBaseKeys {
     const val TOGGLE_SIDE_BAR                  = "toggle side bar"
     const val TOGGLE_TOOL_BAR_MODE             = "toggle tool bar mode"
     const val TOGGLE_TOOL_BAR                  = "toggle tool bar"
+    const val TOGGLE_CROSSHAIRS                = "toggle crosshairs"
     const val FILL_CONNECTED_COMPONENTS        = "fill connected components"
     const val THRESHOLDED                      = "thresholded"
     const val RESET_3D_LOCATION                = "Reset 3D Location"
     const val CENTER_3D_LOCATION               = "Center 3D Location"
     const val SAVE_3D_PNG                      = "Save 3D As PNG"
+    const val OPEN_PROJECT                     = "Open Project"
 
     val NAMED_COMBINATIONS = NamedKeyCombination.CombinationMap(
         OPEN_SOURCE                  byKeyCombo CONTROL_DOWN + O,
@@ -76,6 +78,7 @@ object PainteraBaseKeys {
         TOGGLE_SIDE_BAR                             byKeyCombo P,
         TOGGLE_TOOL_BAR_MODE                        byKeyCombo SHIFT_DOWN + F5,
         TOGGLE_TOOL_BAR                             byKeyCombo F5,
+        TOGGLE_CROSSHAIRS                           byKeyCombo F6,
         CYCLE_CURRENT_SOURCE_FORWARD                byKeyCombo CONTROL_DOWN + TAB,
         CYCLE_CURRENT_SOURCE_BACKWARD               byKeyCombo CONTROL_DOWN + SHIFT_DOWN + TAB,
         TOGGLE_CURRENT_SOURCE_VISIBILITY            byKeyCombo V,
@@ -87,6 +90,7 @@ object PainteraBaseKeys {
         CREATE_NEW_LABEL_DATASET                    byKeyCombo CONTROL_DOWN + SHIFT_DOWN + N,
         SHOW_REPL_TABS                              byKeyCombo SHORTCUT_DOWN + ALT_DOWN + T,
         TOGGLE_FULL_SCREEN                          byKeyCombo F11,
+        OPEN_PROJECT                                byKeyCombo ALT_DOWN + O,
 	)
 
 	@JvmStatic
@@ -110,10 +114,13 @@ enum class LabelSourceStateKeys(lateInitNamedKeyCombo : LateInitNamedKeyCombinat
     SELECT_ALL                                           ( CONTROL_DOWN + A),
     SELECT_ALL_IN_CURRENT_VIEW                           ( CONTROL_DOWN + SHIFT_DOWN + A),
     LOCK_SEGMENT                                         ( L),
+    CYCLE_LOCKED_SEGMENTS_STYLE                          ( D, "cycle locked segments style"),
     NEXT_ID                                              ( N),
     DELETE_ID                                            ( SHIFT_DOWN + BACK_SPACE),
     COMMIT_DIALOG                                        ( C + CONTROL_DOWN),
-    MERGE_ALL_SELECTED                                   ( ENTER + CONTROL_DOWN),
+    FRAG_SEG_ASSIGNMENT_MERGE_SELECTED                   ( CONTROL_DOWN + ENTER, "Merge All Selected Fragments"),
+    FRAG_SEG_ASSIGNMENT_UNDO                             ( CONTROL_DOWN + Z, "Undo Previous Merge/Split Actions"),
+    FRAG_SEG_ASSIGNMENT_REDO                             ( CONTROL_DOWN + SHIFT_DOWN + Z, "Redo Previous Merge/Split Actions"),
     ARGB_STREAM__INCREMENT_SEED                          ( C),
     ARGB_STREAM__DECREMENT_SEED                          ( C + SHIFT_DOWN),
     REFRESH_MESHES                                       ( R),

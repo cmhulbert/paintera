@@ -9,6 +9,7 @@ import javafx.scene.input.MouseButton
 import javafx.scene.input.MouseEvent
 import javafx.scene.input.MouseEvent.MOUSE_CLICKED
 import javafx.util.Duration
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import net.imglib2.RandomAccessibleInterval
 import net.imglib2.realtransform.AffineTransform3D
@@ -20,20 +21,19 @@ import org.janelia.saalfeldlab.fx.extensions.createNullableValueBinding
 import org.janelia.saalfeldlab.fx.midi.MidiButtonEvent
 import org.janelia.saalfeldlab.fx.midi.MidiToggleEvent
 import org.janelia.saalfeldlab.fx.ortho.OrthogonalViews.ViewerAndTransforms
+import org.janelia.saalfeldlab.fx.util.InvokeOnJavaFXApplicationThread
 import org.janelia.saalfeldlab.labels.Label
 import org.janelia.saalfeldlab.paintera.DeviceManager
 import org.janelia.saalfeldlab.paintera.LabelSourceStateKeys.*
 import org.janelia.saalfeldlab.paintera.Style
 import org.janelia.saalfeldlab.paintera.StyleGroup
 import org.janelia.saalfeldlab.paintera.addStyleClass
+import org.janelia.saalfeldlab.paintera.ai.EncodePriority
 import org.janelia.saalfeldlab.paintera.ai.SamEncoder
 import org.janelia.saalfeldlab.paintera.control.ShapeInterpolationController
 import org.janelia.saalfeldlab.paintera.control.actions.*
 import org.janelia.saalfeldlab.paintera.control.modes.ControlMode
 import org.janelia.saalfeldlab.paintera.control.modes.NavigationTool
-import org.janelia.saalfeldlab.paintera.control.modes.PromptFromInterpolant
-import org.janelia.saalfeldlab.paintera.control.modes.PromptFromInterpolant.BOX
-import org.janelia.saalfeldlab.paintera.control.modes.PromptFromInterpolant.DISTANCE_POINTS
 import org.janelia.saalfeldlab.paintera.control.modes.ShapeInterpolationMode
 import org.janelia.saalfeldlab.paintera.control.modes.getInterpolantPrompt
 import org.janelia.saalfeldlab.paintera.control.navigation.TranslationController
@@ -71,16 +71,16 @@ internal class ShapeInterpolationTool(
 	override fun activate() {
 
 		super.activate()
-		//TODO Caleb: this should probably be in the `enter()` of the mode, and the `disabled translate` logic should also
-		mode.disableUnfocusedViewers()
-		/* This action set allows us to translate through the unfocused viewers */
-		paintera.baseView.orthogonalViews().viewerAndTransforms()
-			.filter { !it.viewer().isFocusable }
-			.forEach { disabledViewerAndTransform ->
-				val disabledTranslationActions = disabledViewerActionsMap.computeIfAbsent(disabledViewerAndTransform, disabledViewerActions)
-				val disabledViewer = disabledViewerAndTransform.viewer()
-				disabledTranslationActions.forEach { disabledViewer.installActionSet(it) }
-			}
+		InvokeOnJavaFXApplicationThread {
+			/* This action set allows us to translate through the unfocused viewers */
+			paintera.baseView.orthogonalViews().viewerAndTransforms()
+				.filter { !it.viewer().isFocusable }
+				.forEach { disabledViewerAndTransform ->
+					val disabledTranslationActions = disabledViewerActionsMap.computeIfAbsent(disabledViewerAndTransform, disabledViewerActions)
+					val disabledViewer = disabledViewerAndTransform.viewer()
+					disabledTranslationActions.forEach { disabledViewer.installActionSet(it) }
+				}
+		}
 		/* We want to bind it to our activeViewer bindings instead of the default. */
 		NavigationTool.activate()
 	}
@@ -213,18 +213,22 @@ internal class ShapeInterpolationTool(
 	): AffineTransform3D {
 
 		val newPrediction = mode.samSliceCache[depth] == null
-		if (newPrediction)
-			SamEncoder.cache.embeddingRequester.cancelPendingRequests()
 
-		val samSliceInfo = mode.cacheLoadSamSliceInfo(depth, provideGlobalToViewerTransform = provideGlobalToViewerTransform)
+		val samSliceInfo = mode.cacheLoadSamSliceInfo(
+			depth,
+			provideGlobalToViewerTransform = provideGlobalToViewerTransform,
+			priority = EncodePriority.IMMEDIATE
+		)
 
 		if (!newPrediction && refresh) {
-			controller.getInterpolationImg(samSliceInfo.globalToViewerTransform, closest = true)?.run {
-				val promptStyles = if (mode.samStyleDistancePointToggle.get()) DISTANCE_POINTS else BOX
-				val prompt = getInterpolantPrompt(promptStyles, renderState = samSliceInfo.renderState)
-				samSliceInfo.updatePrompt(prompt)
-			}
+            val interpolationImg = controller.getInterpolationImg(samSliceInfo.globalToViewerTransform, fallbackToNearestSlice = true)
+            interpolationImg?.apply {
+                val promptStyle = mode.samAutoInterpolantStyleProperty.get()
+                val prompt = interpolantSlice.getInterpolantPrompt(promptStyle, renderState = samSliceInfo.renderState)
+                samSliceInfo.updatePrompt(prompt)
 
+                shutdown?.invoke()
+            }
 		}
 
 		val viewerMask = samSliceInfo.mask
@@ -249,26 +253,24 @@ internal class ShapeInterpolationTool(
 			}
 		}
 
-		samTool.lastPredictionProperty.addListener { _, _, prediction ->
-			prediction ?: let {
-				afterPrediction(null)
-				return@addListener
-			}
-			mode.addSelection(prediction.maskInterval, viewerMask, globalTransform) ?: let {
-				afterPrediction(null)
-				return@addListener
+        val prediction = samTool.requestPrediction(samSliceInfo.prompt)
+		prediction.invokeOnCompletion { cause ->
+			val addedSliceTransform = try {
+                @OptIn(ExperimentalCoroutinesApi::class)
+                prediction.takeIf { cause == null }?.getCompleted()
+                    ?.let { mode.addSelection(it.maskInterval, viewerMask, globalTransform) }
+                    ?.let { globalTransform }
+            } finally {
+				samTool.cleanup()
+				samTool.activeViewerProperty.unbind()
 			}
 
-            runCatching {
-			    afterPrediction(globalTransform)
-            }.exceptionOrNull()?.let { e ->
-                LOG.warn(e) { "Error processing SAM prediction" }
-            }
-
-			samTool.cleanup()
-			samTool.activeViewerProperty.unbind()
+			runCatching {
+				afterPrediction(addedSliceTransform)
+			}.exceptionOrNull()?.let { e ->
+				LOG.warn(e) { "Error processing SAM prediction" }
+			}
 		}
-		samTool.requestPrediction(samSliceInfo.prompt)
 		return globalTransform
 	}
 
@@ -489,7 +491,6 @@ internal class ShapeInterpolationTool(
 							fun fillFromViewerMask() {
 								val prevSlice = controller.sliceAt(currentDepth)!!.also {
 									deleteSliceAt(currentDepth, reinterpolate = false)
-									source.resetMasks(false)
 									/* replace mask with new one after deleting slice */
 									mask = getMask()
 								}
@@ -512,7 +513,6 @@ internal class ShapeInterpolationTool(
 							fun fillFromSourceMask() {
 								val prevSlice = controller.sliceAt(currentDepth)?.also {
 									deleteSliceAt(currentDepth, reinterpolate = false)
-									source.resetMasks(false)
 									/* replace mask with new one after deleting slice */
 									mask = getMask()
 								}

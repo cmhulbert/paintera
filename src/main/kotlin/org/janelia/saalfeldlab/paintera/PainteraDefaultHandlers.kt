@@ -3,6 +3,7 @@ package org.janelia.saalfeldlab.paintera
 import org.janelia.saalfeldlab.bdv.fx.viewer.multibox.MultiBoxOverlayConfig
 import bdv.viewer.Interpolation
 import bdv.viewer.Source
+import javafx.application.Platform
 import javafx.beans.InvalidationListener
 import javafx.beans.binding.Bindings
 import javafx.beans.property.SimpleBooleanProperty
@@ -27,6 +28,7 @@ import net.imglib2.Interval
 import net.imglib2.realtransform.AffineTransform3D
 import net.imglib2.util.Intervals
 import org.janelia.saalfeldlab.bdv.fx.viewer.ViewerPanelFX
+import org.janelia.saalfeldlab.fx.ui.ModeToolActionBar
 import org.janelia.saalfeldlab.bdv.fx.viewer.multibox.MultiBoxOverlayRendererFX
 import org.janelia.saalfeldlab.bdv.fx.viewer.scalebar.ScaleBarOverlayRenderer
 import org.janelia.saalfeldlab.control.mcu.MCUButtonControl.TOGGLE_OFF
@@ -56,8 +58,9 @@ import org.janelia.saalfeldlab.paintera.control.modes.ToolMode
 import org.janelia.saalfeldlab.paintera.control.navigation.DisplayTransformUpdateOnResize
 import org.janelia.saalfeldlab.paintera.data.mask.MaskedSource
 import org.janelia.saalfeldlab.paintera.ui.StatusBar.Companion.createPainteraStatusBar
+import org.janelia.saalfeldlab.paintera.control.actions.OpenSource
+import org.janelia.saalfeldlab.paintera.ui.dialogs.create.CreateDataset
 import org.janelia.saalfeldlab.paintera.ui.dialogs.ExportSourceDialog
-import org.janelia.saalfeldlab.paintera.ui.dialogs.open.menu.n5.OpenSourceDialog
 import org.slf4j.LoggerFactory
 import java.lang.invoke.MethodHandles
 import java.util.Arrays
@@ -137,9 +140,10 @@ class PainteraDefaultHandlers(private val paintera: PainteraMainWindow, paneWith
 			}
 		}
 
-		baseView.orthogonalViews().views().forEach { grabFocusOnMouseOver(it) }
+        baseView.orthogonalViews().pane().cells().forEach { grabFocusOnMouseOver(it) }
 
 		globalActionHandlers + addOpenDatasetAction(paneWithStatus.pane)
+		globalActionHandlers + addCreateLabelDatasetAction(paneWithStatus.pane)
 		globalActionHandlers + addExportDatasetAction(paneWithStatus.pane)
 
 		viewerToTransforms[orthogonalViews.topLeft.viewer()] = orthogonalViews.topLeft
@@ -217,6 +221,12 @@ class PainteraDefaultHandlers(private val paintera: PainteraMainWindow, paneWith
 			baseView.viewer3D().setInitialTransformToInterval(sourceIntervalInWorldSpace(it.addedSubList[0]))
 		})
 
+		val viewer3D = baseView.viewer3D()
+		/* while the 3D viewer is maximized, keep the hidden viewers rendering, so their orthoslices stay visible */
+		orthogonalViews.views().forEach { viewer ->
+			viewer.renderWhileHiddenProperty().bind(viewer3D.visibleProperty().and(viewer.visibleProperty().not()))
+		}
+
 		orthogonalViews.pane().apply {
 			cells().forEach { cell ->
 				/* Toggle Maximizing the Viewers */
@@ -226,13 +236,21 @@ class PainteraDefaultHandlers(private val paintera: PainteraMainWindow, paneWith
 						verify("Can Only Maximize From the Main Window ") { cell.scene == paintera.baseView.node.scene }
 						onAction {
 							toggleMaximize(cell)
-							baseView.orthogonalViews().requestRepaint()
+                            if (cell !== viewer3D)
+							    baseView.orthogonalViews().requestRepaint()
 						}
 					}
 					KEY_PRESSED(keyCombinations, PainteraBaseKeys.MAXIMIZE_VIEWER_AND_3D) {
 						keysExclusive = true
 						verify("Can Only Maximize with 3D From the Main Window ") { cell.scene == paintera.baseView.node.scene }
-						onAction { toggleMaximize(cell, orthogonalViews.bottomRight) }
+						onAction {
+                            /* if cell is viewer3D, then just maximize the single cell */
+                            if (cell === viewer3D) {
+                                toggleMaximize(cell)
+                            } else {
+                                toggleMaximize(cell, orthogonalViews.bottomRight)
+                            }
+                        }
 					}
 				}
 				val detachCellActions = painteraActionSet("Detach Viewer", MenuActionType.DetachViewer) {
@@ -332,10 +350,20 @@ class PainteraDefaultHandlers(private val paintera: PainteraMainWindow, paneWith
 	private fun DynamicCellPane.detachCell(cell: Node) {
 		val closeNotifier = SimpleBooleanProperty(false)
 
+		var detachedToolBar: Pair<ToolMode, ModeToolActionBar>? = null
+
+		fun disposeDetachedToolBar() {
+			detachedToolBar?.let { (mode, toolBar) -> mode.disposeToolBar(toolBar) }
+			detachedToolBar = null
+		}
+
 		val uiCallback = { stackPane: StackPane, borderPane: BorderPane ->
 
-			val setupToolbar: (StackPane, Node) -> Unit = { pane, toolbar ->
-				val group = Group(toolbar)
+			val setupToolbar: (StackPane, ToolMode) -> Unit = { pane, mode ->
+				disposeDetachedToolBar()
+				val toolBar = mode.createToolBar()
+				detachedToolBar = mode to toolBar
+				val group = Group(toolBar)
 				group.visibleProperty().bind(paintera.properties.toolBarConfig.isVisibleProperty)
 				group.managedProperty().bind(group.visibleProperty())
 				pane.children.removeIf { it.id == "toolbar" }
@@ -345,17 +373,18 @@ class PainteraDefaultHandlers(private val paintera: PainteraMainWindow, paneWith
 			}
 
 			val toolBarListener = ChangeListener<ControlMode> { _, _, new ->
-				(new as? ToolMode)?.createToolBar()?.let { toolbar -> setupToolbar(stackPane, toolbar) }
-
+				(new as? ToolMode)?.let { mode -> setupToolbar(stackPane, mode) }
 			}
 
-			paintera.baseView.activeModeProperty.let { modeProp ->
-				modeProp.addListener(toolBarListener)
-				(modeProp.value as? ToolMode)?.let { mode -> setupToolbar(stackPane, mode.createToolBar()) }
-			}
+			if (cell is ViewerPanelFX) {
+				paintera.baseView.activeModeProperty.let { modeProp ->
+					modeProp.addListener(toolBarListener)
+					(modeProp.value as? ToolMode)?.let { mode -> setupToolbar(stackPane, mode) }
+				}
 
-			closeNotifier.addListener { _, _, closed ->
-				if (closed) paintera.baseView.activeModeProperty.removeListener(toolBarListener)
+				closeNotifier.addListener { _, _, closed ->
+					if (closed) paintera.baseView.activeModeProperty.removeListener(toolBarListener)
+				}
 			}
 
 			borderPane.bottom =
@@ -365,6 +394,7 @@ class PainteraDefaultHandlers(private val paintera: PainteraMainWindow, paneWith
 
 		val onClose = { stage: Stage ->
 			closeNotifier.set(true)
+			disposeDetachedToolBar()
 			paintera.keyTracker.removeFrom(stage)
 			stage.removeEventFilter(MouseEvent.ANY, paintera.mouseTracker)
 		}
@@ -388,8 +418,9 @@ class PainteraDefaultHandlers(private val paintera: PainteraMainWindow, paneWith
 	}
 
 	private fun toggleInterpolation() {
-		if (globalInterpolationProperty.get() != null) {
-			globalInterpolationProperty.set(if (globalInterpolationProperty.get() == Interpolation.NLINEAR) Interpolation.NEARESTNEIGHBOR else Interpolation.NLINEAR)
+		val currentInterpolation = globalInterpolationProperty.get()
+		if (currentInterpolation != null) {
+			globalInterpolationProperty.set(currentInterpolation.next())
 			baseView.orthogonalViews().requestRepaint()
 		}
 	}
@@ -412,8 +443,13 @@ class PainteraDefaultHandlers(private val paintera: PainteraMainWindow, paneWith
 	}
 
 	fun addOpenDatasetAction(target: Node): ActionSet {
+		val actionSet = OpenSource.actionSet()
+		target.installActionSet(actionSet)
+		return actionSet
+	}
 
-		val actionSet = OpenSourceDialog.actionSet(baseView)
+	fun addCreateLabelDatasetAction(target: Node): ActionSet {
+		val actionSet = CreateDataset.actionSet()
 		target.installActionSet(actionSet)
 		return actionSet
 	}

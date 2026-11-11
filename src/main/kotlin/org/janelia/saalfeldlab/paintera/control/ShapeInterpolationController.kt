@@ -16,7 +16,7 @@ import net.imglib2.converter.logical.Logical
 import net.imglib2.converter.read.BiConvertedRealRandomAccessible
 import net.imglib2.img.array.ArrayImgFactory
 import net.imglib2.img.array.ArrayImgs
-import net.imglib2.interpolation.randomaccess.NLinearInterpolatorFactory
+import net.imglib2.interpolation.randomaccess.ClampingNLinearInterpolatorFactory
 import net.imglib2.loops.LoopBuilder
 import net.imglib2.realtransform.AffineTransform3D
 import net.imglib2.realtransform.Translation3D
@@ -43,7 +43,6 @@ import org.janelia.saalfeldlab.net.imglib2.view.BundleView
 import org.janelia.saalfeldlab.paintera.Paintera
 import org.janelia.saalfeldlab.paintera.PainteraBaseView
 import org.janelia.saalfeldlab.util.math.HashableTransform.Companion.hashable
-import org.janelia.saalfeldlab.paintera.control.assignment.FragmentSegmentAssignment
 import org.janelia.saalfeldlab.paintera.control.paint.ViewerMask
 import org.janelia.saalfeldlab.paintera.control.paint.ViewerMask.Companion.createViewerMask
 import org.janelia.saalfeldlab.paintera.control.selection.SelectedIds
@@ -61,6 +60,7 @@ import java.math.BigDecimal
 import java.math.RoundingMode
 import java.util.Collections
 import java.util.concurrent.CancellationException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 import java.util.function.Supplier
 import kotlin.math.absoluteValue
@@ -73,14 +73,15 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 	private val refreshMeshes: () -> Unit,
 	val selectedIds: SelectedIds,
 	val idService: IdService,
-	val converter: HighlightingStreamConverter<*>,
-	private val assignment: FragmentSegmentAssignment
+	val converter: HighlightingStreamConverter<*>
 ) {
 	enum class ControllerState {
 		Select, Interpolate, Preview, Off, Moving
 	}
 
-	internal var lastSelectedId: Long = 0
+	private var initialId: Long = Label.INVALID
+
+	internal var targetId: Long = Label.INVALID
 
 	internal var interpolationId: Long = Label.INVALID
 
@@ -193,7 +194,7 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 
 		fun newSlice(): SliceInfo {
 			val slice = SliceInfo(viewerMask, globalTransform, maskIntervalOverSelection)
-			slicesAndInterpolants.add(selectionDepth, slice)
+			addSlice(selectionDepth, slice)
 			return slice
 		}
 
@@ -214,11 +215,30 @@ class ShapeInterpolationController<D : IntegerType<D>>(
    		return slice
 	}
 
+	private val trackedViewerMasks = ConcurrentHashMap.newKeySet<ViewerMask>()
+
+	private fun addSlice(depth: Double, slice: SliceInfo) {
+		trackedViewerMasks += slice.mask
+		slicesAndInterpolants.add(depth, slice)
+	}
+
+	/* a mask from [getMask] that never became a slice is not shut down by anyone else */
+	private fun ViewerMask.shutdownIfUntracked() {
+		takeUnless { it in trackedViewerMasks }?.shutdown?.run()
+	}
+
+	private fun shutdownSliceMasks() {
+		val masks = trackedViewerMasks.toList()
+		trackedViewerMasks -= masks.toSet()
+		/* queued behind any interpolation still reading the masks */
+		interpolationScope.launch(NonCancellable) {
+			masks.forEach { it.shutdown?.run() }
+		}
+	}
+
 	internal fun sliceAt(depth: Double) = slicesAndInterpolants.getSliceAtDepth(depth)
 
-	internal fun adjacentSlices(depth: Double) = slicesAndInterpolants.run {
-		previousSlice(depth) to nextSlice(depth)
-	}
+	internal fun adjacentSlices(depth: Double) = slicesAndInterpolants.adjacentSlices(depth)
 
 	fun enterShapeInterpolation(viewer: ViewerPanelFX) {
 		if (isControllerActive) {
@@ -229,9 +249,13 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 
 		activeViewer = viewer
 
-		/* Store all the previous activated Ids*/
-		lastSelectedId = assignment.getSegment(selectedIds.lastSelection)
-		if (lastSelectedId == Label.INVALID) lastSelectedId = idService.next()
+        /* store the lastSelection to restore after */
+        initialId = selectedIds.lastSelection
+        /* use lastSelection as interpolation Id; if INVALID, get a new valid one*/
+        targetId = initialId
+            .takeUnless { it == Label.INVALID }
+            ?: idService.next()
+
 		selectNewInterpolationId()
 		initialGlobalToViewerTransform = globalToViewerTransform
 		activeViewer!!.addTransformListener(viewerTransformDepthUpdater)
@@ -258,20 +282,26 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 		// extra cleanup if shape interpolation was aborted
 		if (!completed) {
 			interruptInterpolation("Exiting Shape Interpolation")
-			source.resetMasks(true)
+			source.hideCurrentMask()
+			shutdownSliceMasks()
 		}
 
 
 		/* Reset the selection state */
-		converter.removeColor(lastSelectedId)
 		converter.removeColor(interpolationId)
+		when {
+            /* activate `initialId` if valid, else if completed, activate the targetId */
+			initialId != Label.INVALID -> selectedIds.activateAlso(initialId)
+			completed -> selectedIds.activateAlso(targetId)
+		}
 		selectedIds.deactivate(interpolationId)
-		selectedIds.activateAlso(lastSelectedId)
 		controllerState = ControllerState.Off
 		slicesAndInterpolants.clear()
+		currentViewerMask?.shutdownIfUntracked()
 		currentViewerMask = null
 		globalCompositeFillAndInterpolationImgs = null
-		lastSelectedId = Label.INVALID
+        initialId = Label.INVALID
+		targetId = Label.INVALID
 		interpolationId = Label.INVALID
 
 		activeViewer!!.removeTransformListener(viewerTransformDepthUpdater)
@@ -304,7 +334,10 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 	@OptIn(ExperimentalCoroutinesApi::class)
 	@Synchronized
 	fun interpolateBetweenSlices(replaceExistingInterpolants: Boolean) {
-		if (freezeInterpolation) return
+		if (freezeInterpolation) {
+			isBusy = false
+			return
+		}
 		if (slicesAndInterpolants.slices.size < 2) {
 			updateSliceAndInterpolantsCompositeMask()
 			isBusy = false
@@ -341,20 +374,32 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 			updateInterval
 		}.also { job ->
 			job.invokeOnCompletion { cause ->
-				cause?.let {
-					LOG.debug(cause) { "Interpolation job cancelled" }
-				} ?: InvokeOnJavaFXApplicationThread { controllerState = ControllerState.Preview }
-
-				job.getCompleted()?.let { updateInterval ->
-					requestRepaint(updateInterval)
-				} ?: let {
-					/* a bit of a band-aid. It shouldn't be triggered often, but occasionally when an interpolation is triggered
-					* and there is no interpolation to be done (i.e. interpolation is already done, no new slices) then the refresh
-					* interval can desync, and show an empty interpolation result. This isn't a great fix, doesn't solve the underlying
-					* cause, but should stop it from happening as frequently. */
-					paintera().orthogonalViews().requestRepaint()
+				when (cause) {
+					null -> {
+						InvokeOnJavaFXApplicationThread { controllerState = ControllerState.Preview }
+						job.getCompleted()?.let { updateInterval ->
+							requestRepaint(updateInterval)
+						} ?: let {
+							/* a bit of a band-aid. It shouldn't be triggered often, but occasionally when an interpolation is triggered
+							* and there is no interpolation to be done (i.e. interpolation is already done, no new slices) then the refresh
+							* interval can desync, and show an empty interpolation result. This isn't a great fix, doesn't solve the underlying
+							* cause, but should stop it from happening as frequently.
+							* ---
+							* Its also possible its not longer required, but it's quite difficult to convince that it's not longer helpful. */
+							paintera().orthogonalViews().requestRepaint()
+						}
+					}
+					is CancellationException -> LOG.debug(cause) { "Interpolation job cancelled" }
+					else -> {
+						LOG.error(cause) { "Interpolation failed" }
+						InvokeOnJavaFXApplicationThread {
+							if (controllerState == ControllerState.Interpolate)
+								controllerState = ControllerState.Select
+						}
+					}
 				}
-				isBusy = false
+				/* a canceled job may have been replaced by one that is still running */
+				InvokeOnJavaFXApplicationThread { isBusy = interpolationSupervisor.children.any { it.isActive } }
 			}
 		}
 	}
@@ -368,10 +413,14 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 			togglePreviewMode()
 		}
 		if (controllerState == ControllerState.Interpolate) {
-			// wait until the interpolation is done
-			runBlocking { interpolationSupervisor.children.forEach { it.join() } }
+			/* wait until interpolation is done */
+			val interpolations = interpolationSupervisor.children.toList()
+			runBlocking { interpolations.joinAll() }
+
+			if (interpolations.any { it.isCancelled })
+				return false
+			controllerState = ControllerState.Preview
 		}
-		assert(controllerState == ControllerState.Preview)
 
 		val globalToSource = source.getSourceTransformForMask(source.currentMask.info).inverse()
 		val slicesUnionSourceInterval = slicesAndInterpolants
@@ -384,17 +433,16 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 
 		LOG.trace { "Applying interpolated mask using bounding box of size ${Intervals.dimensionsAsLongArray(slicesUnionSourceInterval)}" }
 
-		val finalLastSelectedId = lastSelectedId
+		val finalTargetId = targetId
 		val finalInterpolationId = interpolationId
-		if (Label.regular(finalLastSelectedId)) {
+		if (Label.regular(finalTargetId)) {
 			val maskInfo = source.currentMask.info
-			source.resetMasks(false)
 			val interpolatedMaskImgsA = globalCompositeFillAndInterpolationImgs!!.first
 				.affineReal(globalToSource)
 				.convert(UnsignedLongType(Label.INVALID)) { input, output ->
 					val originalLabel = input.long
 					val label = if (originalLabel == finalInterpolationId) {
-						finalLastSelectedId
+						finalTargetId
 					} else input.get()
 					output.set(label)
 				}
@@ -405,17 +453,19 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 					out.isValid = isValid
 					if (isValid) {
 						val originalLabel = input.get().get()
-						val label = if (originalLabel == finalInterpolationId) finalLastSelectedId else input.get().get()
+						val label = if (originalLabel == finalInterpolationId) finalTargetId else input.get().get()
 						out.get().set(label)
 					}
 				}
-			source.setMask(
-				maskInfo,
-				interpolatedMaskImgsA,
-				interpolatedMaskImgsB,
-				null, null, null, MaskedSource.VALID_LABEL_CHECK
-			)
-
+			synchronized(source) {
+				source.hideCurrentMask()
+				source.setMask(
+					maskInfo,
+					interpolatedMaskImgsA,
+					interpolatedMaskImgsB,
+					null, null, null, MaskedSource.VALID_LABEL_CHECK
+				)
+			}
 		}
 		source.isApplyingMaskProperty.addListener(doneApplyingMaskListener)
 		source.applyMask(source.currentMask, slicesUnionSourceInterval, MaskedSource.VALID_LABEL_CHECK)
@@ -427,16 +477,18 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 
 	private fun selectNewInterpolationId() {
 		/* Grab the color of the previously active ID. We will make our selection ID color slightly different to indicate selection. */
-		val packedLastARGB = converter.stream.argb(lastSelectedId)
+		val packedLastARGB = converter.stream.argb(targetId)
 		val originalColor = Colors.toColor(packedLastARGB)
 		val fillLabelColor = Color(originalColor.red, originalColor.green, originalColor.blue, activeSelectionAlpha)
 		interpolationId = idService.nextTemporary()
 		converter.setColor(interpolationId, fillLabelColor, true)
-		selectedIds.activateAlso(interpolationId, lastSelectedId)
+		selectedIds.activateAlso(interpolationId, targetId)
 	}
 
 	private fun doneApplyingMask() {
 		source.isApplyingMaskProperty.removeListener(doneApplyingMaskListener)
+		if (!isControllerActive)
+			shutdownSliceMasks()
 		// generate mesh for the interpolated shape
 		refreshMeshes()
 	}
@@ -498,11 +550,12 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 
 		/* Set the interpolatedMaskImgs to the composite fill+interpolation RAIs*/
 		globalCompositeFillAndInterpolationImgs = compositeMaskInGlobal to compositeVolatileMaskInGlobal
-		val maskInfo = currentViewerMask?.info ?: MaskInfo(0, currentBestMipMapLevel)
+		val maskInfo = MaskInfo(0, currentBestMipMapLevel)
 		currentViewerMask?.setMaskOnUpdate = false
-		val globalToSource = AffineTransform3D().also { source.getSourceTransform(0, currentBestMipMapLevel, it) }.inverse()
+		val globalToSource = AffineTransform3D().also { source.getSourceTransform(0, maskInfo.level, it) }.inverse()
 		synchronized(source) {
-			source.resetMasks(false)
+			/* the current mask may be a slice's; slice masks are shut down when shape interpolation ends */
+			source.hideCurrentMask()
 			source.setMask(
 				maskInfo,
 				compositeMaskInGlobal.affine(globalToSource),
@@ -553,7 +606,7 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 
 	private fun updateSliceAndInterpolantsCompositeMask() {
 		if (numSlices == 0) {
-			source.resetMasks()
+			source.hideCurrentMask()
 			paintera().orthogonalViews().requestRepaint()
 		} else {
 			try {
@@ -582,13 +635,26 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 		return source.createViewerMask(maskInfo, activeViewer!!, setMask = false)
 	}
 
-	fun getMask(targetMipMapLevel: Int = currentBestMipMapLevel, ignoreExisting: Boolean = false): ViewerMask {
+    /**
+     * Returns a mask that is valid for the current state of the ShapeInterpolationController.
+     * It may create a new mask if none exists.
+     * It may prefill a new mask from an interpolated portion if creating a new mask over an interpolant
+     * It may return the current mask if it is valid for the current state.
+     *
+     * It will also ensure the returned mask is valid, i.e. set on the MaskedSource
+     *
+     * @param targetMipMapLevel the target mip map level
+     * @param ignoreExisting create a new mask even if a slice exists at the current depth
+     * @return the viewer mask
+     */
+    fun getMask(targetMipMapLevel: Int = currentBestMipMapLevel, ignoreExisting: Boolean = false): ViewerMask {
 
 		/* If we have a mask, get it; else create a new one */
 		val depth = currentDepth
 		val currentSlice = sliceAtCurrentDepth
 		val currentSliceBoundingBox = currentSlice?.maskBoundingBox
 
+		val previousMask = currentViewerMask
  		currentViewerMask = when {
 			/* No existing slice, or we are ignoring it; make a new one */
 			currentSlice == null || ignoreExisting -> newMask(targetMipMapLevel)
@@ -604,7 +670,12 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 			/* wrap the existing mask at a different scale level */
 			else -> wrapExistingSlice(currentSlice, targetMipMapLevel)
 		}
-		currentViewerMask?.setViewerMaskOnSource()
+		/* ensure this is an atomic operation */
+		synchronized(source) {
+			source.hideCurrentMask()
+			previousMask?.shutdownIfUntracked()
+			currentViewerMask?.setViewerMaskOnSource()
+		}
 
 		if (preview && slicesAndInterpolants.getInterpolantAtDepth(currentDepth) != null)
 			copyInterpolationToMask()
@@ -649,7 +720,6 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 
 		/* Replace old slice info */
 		slicesAndInterpolants.removeSlice(existingSlice)
-		existingSlice.mask.shutdown?.run()
 
 		val newSlice = SliceInfo(
 			newMask,
@@ -659,48 +729,86 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 				oldIntervalInNew.maxAsDoubleArray().also { it[2] = 0.0 }
 			).smallestContainingInterval
 		)
-		slicesAndInterpolants.add(currentDepth, newSlice)
+		addSlice(currentDepth, newSlice)
 		return newMask
 	}
 
+    /**
+     * View over the slices mask, in viewer space. `null` if the [SliceInfo.maskBoundingBox] is null.
+     *
+     * @return the interval view
+     */
+    private fun SliceInfo.maskInViewerSpace(): IntervalView<UnsignedLongType>? {
+
+        val maskInterval = maskBoundingBox ?: return null
+
+        val translation = mask.initialMaskToViewerTransform.translation.also { it[2] = 0.0 }
+            .map { it.toLong() }
+            .toLongArray()
+        return mask.viewerImg
+            .interval(maskInterval)
+            .translate(*translation)
+    }
+
+    /**  Wrapper class for an interpolant slice and an optional shutdown to cleanup. */
+    internal class InterpolationImage(val interpolantSlice: IntervalView<UnsignedLongType>, val shutdown: (() -> Unit)? = null)
+
 	/**
-	 * Get 2d interpolation img slice at [depth].
-	 *  If [closest] then grab the closest if no interpolation result at [depth]
+	 * Get an interpolation img slice at [depth] if possible.
 	 *
 	 * @param globalToViewerTransform to slice the interpolation img at
-	 * @param closest will grab the closest img if no interpolation img results at [depth]
-	 * @return 2D img in viewer space containing the interpolation img at [depth], or [closest].
-	 *  Null if the img at the slice is present, but intentionally empty.
+	 * @param fallbackToNearestSlice will grab the nearest img if [depth] is not between two slices and a nearest slice exists.
+	 * @return 2D img in viewer space containing the resulting interpolation img.
+	 *  null if the img at the slice is present, but intentionally empty.
 	 */
-	internal fun getInterpolationImg(globalToViewerTransform: AffineTransform3D, closest: Boolean = false): IntervalView<UnsignedLongType>? {
-
-		fun SliceInfo.maskInViewerSpace(): IntervalView<UnsignedLongType>? {
-
-			val maskInterval = maskBoundingBox ?: return null
-
-
-			val translation = mask.initialMaskToViewerTransform.translation.also { it[2] = 0.0 }
-			return Views.translate(mask.viewerImg.interval(maskInterval), *translation.map { it.toLong() }.toLongArray())
-		}
+	internal fun getInterpolationImg(globalToViewerTransform: AffineTransform3D, fallbackToNearestSlice: Boolean = false): InterpolationImage? {
 
 		val depth = depthAt(globalToViewerTransform)
-		sliceAt(depth).takeIf {
-			val maskTransform = it?.mask?.initialGlobalToViewerTransform?.hashable()
-			val currentTransform = globalToViewerTransform.hashable()
-			maskTransform == currentTransform
-		}?.let { return it.maskInViewerSpace() }
 
-		val imgSliceMask = source.createViewerMask(MaskInfo(0, currentBestMipMapLevel), activeViewer!!, setMask = false, initialGlobalToViewerTransform = globalToViewerTransform)
-		copyInterpolationToMask(imgSliceMask, replaceExisting = false)?.let { it.maskInViewerSpace()?.let { img -> return img } }
+        /* If at a matching slice, return it */
+        val matchingSlice = sliceAt(depth).takeIf {
+            val maskTransform = it?.mask?.initialGlobalToViewerTransform?.hashable()
+            val currentTransform = globalToViewerTransform.hashable()
+            maskTransform == currentTransform
+        }
+        matchingSlice?.let {
+            /* don't pass in the shutdown; we didn't create this mask, so we don't own it. */
+            return it.maskInViewerSpace()?.let { interpolantSlice -> InterpolationImage(interpolantSlice) }
+        }
 
-		if (!closest)
-			return null
+        /* If an interpolant exists at depth, return a mask for it (if non-empty)*/
+        slicesAndInterpolants.getInterpolantAtDepth(depth)?.let {
+            /* If in between two slices, copy the interpolant to a new mask and return it. */
+            val viewerMask = source.createViewerMask(
+                MaskInfo(0, currentBestMipMapLevel),
+                activeViewer!!,
+                setMask = false,
+                initialGlobalToViewerTransform = globalToViewerTransform
+            )
+            val maskForInterpolant = copyInterpolationToMask(
+                viewerMask = viewerMask,
+                replaceExisting = false
+            )
+            /* for the slice match case above, we return even if it's null.
+            * For the interpolant case, we intentionally only base on the interpolant if the resulting mask in non-empty (i.e. non-null). */
+            maskForInterpolant?.maskInViewerSpace()?.let {
+                return InterpolationImage(it, viewerMask.shutdown::run)
+            }
 
-		return adjacentSlices(depth)
-			.toList()
-			.filterNotNull()
-			.minByOrNull { (depthAt(it.globalTransform) - depth).absoluteValue }
-			?.let { return it.maskInViewerSpace() }
+            /* the interpolant is empty at this depth; nothing will read the mask we created for it */
+            viewerMask.shutdown?.run()
+        }
+
+
+        return if (fallbackToNearestSlice)
+            adjacentSlices(depth)
+                .toList()
+                .filterNotNull()
+                .minByOrNull { (depthAt(it.globalTransform) - depth).absoluteValue }
+                ?.maskInViewerSpace()
+                ?.let { InterpolationImage(it) }
+        else
+            null
 	}
 
 	private fun copyInterpolationToMask(viewerMask: ViewerMask = currentViewerMask!!, replaceExisting: Boolean = true): SliceInfo? {
@@ -713,8 +821,8 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 		/* get union of adjacent slices bounding boxes */
 		val unionInterval = let {
 
-			val sourceIntervalInMaskSpace = viewerMask.run { currentMaskToSourceTransform.inverse().estimateBounds(source.getSource(0, info.level)) }
-			val interpolantIntervalInMaskSpace = viewerMask.currentGlobalToMaskTransform.estimateBounds(interpolantInterval)
+			val sourceIntervalInMaskSpace = viewerMask.run { initialMaskToSourceTransform.inverse().estimateBounds(source.getSource(0, info.level)) }
+			val interpolantIntervalInMaskSpace = viewerMask.initialGlobalToMaskTransform.estimateBounds(interpolantInterval)
 
 			val minZSlice = interpolantIntervalInMaskSpace.minAsDoubleArray().also { it[2] = 0.0 }
 			val maxZSlice = interpolantIntervalInMaskSpace.maxAsDoubleArray().also { it[2] = 0.0 }
@@ -722,7 +830,7 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 
 
 			val interpolatedMaskView = interpolant.dataInterpolant
-				.affine(viewerMask.currentGlobalToMaskTransform)
+				.affine(viewerMask.initialGlobalToMaskTransform)
 				.interval(interpolantIntervalSliceInMaskSpace)
 			val fillMaskOverInterval = viewerMask.viewerImg.apply {
 				extendValue(Label.INVALID)
@@ -749,7 +857,7 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 			/* remove the old interpolant*/
 			slicesAndInterpolants.removeIfInterpolantAt(currentDepth)
 			/* add the new slice */
-			slicesAndInterpolants.add(currentDepth, slice)
+			addSlice(currentDepth, slice)
 		}
 		return slice
 	}
@@ -897,7 +1005,7 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 
 			val scaledInterpolatedDistanceTransform = distanceTransformStack
 				.extendValue(extendValue)
-				.interpolate(NLinearInterpolatorFactory())
+				.interpolate(ClampingNLinearInterpolatorFactory())
 				.affineReal(distanceScale)
 
 			val interpolatedShapeRaiInSource = scaledInterpolatedDistanceTransform.convert(targetValue.createVariable()) { input, output: T ->
@@ -1109,6 +1217,32 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 			return null
 		}
 
+        /**
+         * Get the nearest slices before and after [depth].
+         * If [depth] is outside of the existing shape interpolation, one or both slices may be null.
+         *
+         * @param depth to query for adjacent slices
+         * @return the slices immediately preceding and following [depth], if they exist
+         */
+        @Synchronized
+        fun adjacentSlices(depth: Double): Pair<SliceInfo?, SliceInfo?> {
+            var prevSlice : SliceInfo? = null
+            var nextSlice : SliceInfo? = null
+
+            for (sliceOrInterpolant in list) {
+                if (sliceOrInterpolant.isSlice) {
+                    if (sliceOrInterpolant.sliceDepth < depth) {
+                        prevSlice = sliceOrInterpolant.getSlice()
+                    } else if (sliceOrInterpolant.sliceDepth > depth) {
+                        nextSlice = sliceOrInterpolant.getSlice()
+                        break
+                    }
+                }
+            }
+
+            return prevSlice to nextSlice
+        }
+
 		val slices: List<SliceInfo>
 			@Synchronized
 			get() = mutableListOf<SliceInfo>().let {
@@ -1185,7 +1319,9 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 		val globalTransform: AffineTransform3D,
 		selectionInterval: Interval? = null
 	) {
-		val maskBoundingBox: Interval? by LazyForeignValue({ selectionIntervals.toList() }) {
+        /** bounding box of the slice mask. Recomputed when a selection is added, so it may grow or shrink.
+         * If the slice is modified such that there are no painted pixels in the mask, this will return null. */
+        val maskBoundingBox: Interval? by LazyForeignValue({ selectionIntervals.toList() }) {
 			computeBoundingBoxInInitialMask()
 		}
 		val globalBoundingBox: RealInterval?
@@ -1221,9 +1357,8 @@ class ShapeInterpolationController<D : IntegerType<D>>(
 							.reduce { a, b -> a && b }
 			}
 
-			val sourceInMaskInterval = mask.initialMaskToSourceTransform.inverse().estimateBounds(mask.source.getSource(0, mask.info.level))
 			selectionIntervals
-				.map { BundleView(mask.viewerImg).interval(it intersect sourceInMaskInterval) }
+				.map { BundleView(mask.viewerImg).interval(it intersect mask.viewerImg) }
 				.map {
 					val shrinkingInterval = ShrinkingInterval(it.numDimensions())
 					LoopBuilder.setImages(it).forEachPixel { access ->

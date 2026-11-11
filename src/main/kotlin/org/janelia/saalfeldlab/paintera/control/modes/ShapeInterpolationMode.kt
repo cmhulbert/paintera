@@ -1,7 +1,7 @@
 package org.janelia.saalfeldlab.paintera.control.modes
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import javafx.beans.property.SimpleBooleanProperty
+import javafx.beans.property.SimpleObjectProperty
 import javafx.beans.value.ChangeListener
 import javafx.collections.FXCollections
 import javafx.collections.ObservableList
@@ -18,6 +18,7 @@ import net.imglib2.algorithm.labeling.ConnectedComponents
 import net.imglib2.algorithm.morphology.distance.DistanceTransform
 import net.imglib2.img.array.ArrayImgs
 import net.imglib2.realtransform.AffineTransform3D
+import net.imglib2.realtransform.Translation3D
 import net.imglib2.type.logic.BoolType
 import net.imglib2.type.numeric.IntegerType
 import net.imglib2.type.numeric.integer.UnsignedLongType
@@ -37,8 +38,10 @@ import org.janelia.saalfeldlab.fx.util.InvokeOnJavaFXApplicationThread
 import org.janelia.saalfeldlab.labels.Label
 import org.janelia.saalfeldlab.paintera.*
 import org.janelia.saalfeldlab.paintera.LabelSourceStateKeys.*
+import org.janelia.saalfeldlab.paintera.ai.EncodePriority
 import org.janelia.saalfeldlab.paintera.ai.ImageRenderer.calculateTargetScreenScaleFactor
 import org.janelia.saalfeldlab.paintera.ai.SamEncoder
+import org.janelia.saalfeldlab.paintera.ai.sam.MultipleChoicePrompt
 import org.janelia.saalfeldlab.paintera.control.ShapeInterpolationController
 import org.janelia.saalfeldlab.paintera.control.ShapeInterpolationController.ControllerState
 import org.janelia.saalfeldlab.paintera.control.ShapeInterpolationController.SliceInfo
@@ -46,6 +49,8 @@ import org.janelia.saalfeldlab.paintera.control.actions.AllowedActions
 import org.janelia.saalfeldlab.paintera.control.actions.NavigationActionType
 import org.janelia.saalfeldlab.paintera.control.actions.PaintActionType
 import org.janelia.saalfeldlab.paintera.control.modes.PromptFromInterpolant.*
+import org.janelia.saalfeldlab.paintera.control.modes.ShapeInterpolationMode.SamAutoInterpolantStyle
+import org.janelia.saalfeldlab.paintera.control.paint.LabelMaskSetting
 import org.janelia.saalfeldlab.paintera.control.paint.ViewerMask
 import org.janelia.saalfeldlab.paintera.control.paint.ViewerMask.Companion.createViewerMask
 import org.janelia.saalfeldlab.paintera.control.tools.Tool
@@ -62,14 +67,23 @@ import org.janelia.saalfeldlab.samlink.decode.SamPointLabel
 import org.janelia.saalfeldlab.samlink.decode.SamPrompt
 import org.janelia.saalfeldlab.util.*
 import org.janelia.saalfeldlab.util.math.HashableTransform.Companion.hashable
-import org.kordamp.ikonli.fontawesome.FontAwesome
+import org.kordamp.ikonli.Ikon
+import org.kordamp.ikonli.fontawesome6.FontAwesomeRegular
+import org.kordamp.ikonli.fontawesome6.FontAwesomeSolid
 import java.util.concurrent.CancellationException
+import kotlin.math.ceil
 
 private val LOG = KotlinLogging.logger { }
 
 class ShapeInterpolationMode<D : IntegerType<D>>(val controller: ShapeInterpolationController<D>, private val previousMode: ControlMode) : AbstractToolMode() {
 
 	internal val samSliceCache = SamSliceCache()
+
+	override val modeSettings: ObservableList<ModeSetting> by lazy {
+		FXCollections.observableArrayList(
+			LabelMaskSetting.forObservableSourceState(activeSourceStateProperty)
+		)
+	}
 
 	private val paintBrushTool by lazy { ShapeInterpolationPaintBrushTool(activeSourceStateProperty, this) }
 	private val fill2DTool by lazy { ShapeInterpolationFillTool(controller, activeSourceStateProperty, this) }
@@ -112,6 +126,8 @@ class ShapeInterpolationMode<D : IntegerType<D>>(val controller: ShapeInterpolat
 		activeViewerProperty.unbind()
 		/* Try to initialize the tool, if state is valid. If not, change back to previous mode. */
 		val viewerAndTransforms = activeViewerProperty.get() ?: return reset("No Active Viewer")
+		/* disable non-active viewers */
+		disableViewersExcept(viewerAndTransforms.viewer())
         SamEncoder.cache.startNavigationBasedRequests(viewerAndTransforms)
 		controller.apply {
 			if (!isControllerActive && source.currentMask == null && source.isApplyingMaskProperty.not().get()) {
@@ -135,10 +151,12 @@ class ShapeInterpolationMode<D : IntegerType<D>>(val controller: ShapeInterpolat
 		enableAllViewers()
 	}
 
+	private var savedActiveFragmentAlpha: Int? = null
 	private fun ShapeInterpolationController<*>.modifyFragmentAlpha() {
 		/* set the converter fragment alpha to be the same as the segment. We do this so we can use the fragment alpha for the
 		* selected objects during shape interpolation flood fill. This needs to be un-done in the #deactivate */
 		converter.activeFragmentAlphaProperty().apply {
+			savedActiveFragmentAlpha = get()
 			activeSelectionAlpha = get().toDouble() / 255.0
 			set(converter.activeSegmentAlphaProperty().get())
 		}
@@ -146,10 +164,20 @@ class ShapeInterpolationMode<D : IntegerType<D>>(val controller: ShapeInterpolat
 
 	private fun ShapeInterpolationController<*>.resetFragmentAlpha() {
 		/* Add the activeFragmentAlpha back when we are done */
-		converter.activeFragmentAlphaProperty().set((activeSelectionAlpha * 255).toInt())
+		savedActiveFragmentAlpha?.let { converter.activeFragmentAlphaProperty().set(it) }
+		savedActiveFragmentAlpha = null
 	}
 
-	internal val samStyleDistancePointToggle = SimpleBooleanProperty(true)
+	internal enum class SamAutoInterpolantStyle {
+		/** Box around interpolant*/
+		BOX,
+		/** Foreground Point at inner-most distance per connected component  */
+		DISTANCE_POINTS,
+		/** Best IoU over each SamAutoInterpolantStyle */
+		AUTO
+	}
+
+	internal val samAutoInterpolantStyleProperty = SimpleObjectProperty(SamAutoInterpolantStyle.AUTO)
 
 	private fun modeActions(): List<ActionSet> {
 		return mutableListOf(
@@ -264,13 +292,19 @@ class ShapeInterpolationMode<D : IntegerType<D>>(val controller: ShapeInterpolat
 			painteraActionSet("change auto sam style") {
 				KEY_PRESSED(KeyCode.B) {
 					onAction {
-						samStyleDistancePointToggle.set(!samStyleDistancePointToggle.get())
+						val newStyle = samAutoInterpolantStyleProperty.get().let {
+							val nextIdx = (SamAutoInterpolantStyle.entries.indexOf(it) + 1) % SamAutoInterpolantStyle.entries.size
+							val nextStyle = SamAutoInterpolantStyle.entries[nextIdx]
+							samAutoInterpolantStyleProperty.set(nextStyle)
+							nextStyle
+						}
 
-						data class SamStyleToggle(val icon: FontAwesome, val title: String, val text: String)
-						val (toggle, title, text) = if (samStyleDistancePointToggle.get())
-							SamStyleToggle(FontAwesome.TOGGLE_LEFT, "Toggle Sam Style", "Style: Interpolant Distance Point")
-						else
-							SamStyleToggle(FontAwesome.TOGGLE_RIGHT, "Toggle Sam Style", "Style: Interpolant Interval")
+						data class SamStyleToggle(val icon: Ikon, val title: String, val text: String)
+						val (toggle, title, text) = when (newStyle) {
+							SamAutoInterpolantStyle.BOX -> SamStyleToggle(FontAwesomeRegular.SQUARE, "Toggle Sam Style", "Style: Interpolant Interval")
+							SamAutoInterpolantStyle.DISTANCE_POINTS -> SamStyleToggle(FontAwesomeSolid.RULER, "Toggle Sam Style", "Style: Interpolant Distance Point")
+							SamAutoInterpolantStyle.AUTO -> SamStyleToggle(FontAwesomeSolid.BOLT, "Toggle Sam Style", "Style: Auto")
+						}
 
 						InvokeOnJavaFXApplicationThread {
 							val notification = Notifications.create()
@@ -531,22 +565,44 @@ class ShapeInterpolationMode<D : IntegerType<D>>(val controller: ShapeInterpolat
 		}
 	}
 
-	internal fun cacheLoadSamSliceInfo(depth: Double, translate: Boolean = depth != controller.currentDepth, provideGlobalToViewerTransform: AffineTransform3D? = null): SamSliceInfo {
+	internal fun cacheLoadSamSliceInfo(
+		depth: Double,
+		translate: Boolean = depth != controller.currentDepth,
+		provideGlobalToViewerTransform: AffineTransform3D? = null,
+		priority: EncodePriority = EncodePriority.EAGER
+	): SamSliceInfo {
 
-		val globalToViewerTransform = provideGlobalToViewerTransform ?: targetTransform(depth, translate)
-		val cachedSliceInfo = samSliceCache[depth]?.takeIf {
-			it.globalToViewerTransform.hashable() == globalToViewerTransform.hashable()
+		val globalToViewerTransform = (provideGlobalToViewerTransform ?: targetTransform(depth, translate)).copy()
+		val viewerAndTransforms = activeViewerProperty.value!!
+		val viewer = viewerAndTransforms.viewer()!!
+		val width = viewer.width
+		val height = viewer.height
+
+        /* If no transform is provided, and `translate` is true, then we translate the target transform
+         * to center on the interpolant at that depth. This needs to be done prior to checking the cached
+         * transform, since a change to the adjacent slices may modify the center of the interpolant
+         * at the target depth. */
+		val centerOnInterpolant = translate && provideGlobalToViewerTransform == null
+        val interpolantImg = controller.getInterpolationImg(globalToViewerTransform, fallbackToNearestSlice = true)
+        val interpolantInViewer = when {
+            interpolantImg == null -> null
+            centerOnInterpolant -> alignTransformAndViewCenter(interpolantImg.interpolantSlice, globalToViewerTransform, width, height)
+            else -> interpolantImg.interpolantSlice
+        }
+
+		val cachedSliceInfo = samSliceCache[depth]?.also { cached ->
+            val transformsMatch = cached.globalToViewerTransform.hashable() == globalToViewerTransform.hashable()
+            if (transformsMatch) {
+                LOG.debug { "Returning cached slice info for depth $depth" }
+                interpolantImg?.shutdown?.invoke()
+                return cached
+            }
 		}
-		if (cachedSliceInfo != null)
-			return cachedSliceInfo
+
+        LOG.debug { "Creating new slice info for depth $depth" }
 
 
 		val newSliceInfo = with(controller) {
-			val viewerAndTransforms = this@ShapeInterpolationMode.activeViewerProperty.value!!
-			val viewer = viewerAndTransforms.viewer()!!
-			val width = viewer.width
-			val height = viewer.height
-
 			val maskInfo = MaskInfo(0, currentBestMipMapLevel)
 			val mask = source.createViewerMask(maskInfo, viewer, setMask = false, initialGlobalToViewerTransform = globalToViewerTransform)
 
@@ -556,28 +612,36 @@ class ShapeInterpolationMode<D : IntegerType<D>>(val controller: ShapeInterpolat
 				.map { sac -> getDataSourceAndConverter<Any>(sac) } // to ensure non-volatile
 				.toList()
 
-			/* Lazy so it's not evaluated until after `alignTransformAndViewCenter` which potentially modifies `globalToViewerTransform`,
-			* which is used to create the `mask.initialGlobalToViewerTransform` which we copy for this RenderUnitState.
-			* phew. */
-			val renderState by lazy(LazyThreadSafetyMode.NONE) {
-				RenderUnitState(mask.initialGlobalToViewerTransform.copy(), mask.info.time, sources, width.toLong(), height.toLong())
-			}
-			val interpolationPrompt = controller.getInterpolationImg(globalToViewerTransform, closest = true)?.let {
-				val interpolantInViewer = if (translate) alignTransformAndViewCenter(it, globalToViewerTransform, width, height) else it
-				val promptStyle = if (samStyleDistancePointToggle.get()) DISTANCE_POINTS else BOX
-
-				interpolantInViewer.getInterpolantPrompt(promptStyle, renderState = renderState)
+			val renderState = RenderUnitState(mask.initialGlobalToViewerTransform.copy(), mask.info.time, sources, width.toLong(), height.toLong())
+			val interpolationPrompt = interpolantInViewer?.let {
+				val promptStyle = samAutoInterpolantStyleProperty.get()
+				it.getInterpolantPrompt(promptStyle, renderState = renderState)
 			} ?: let {
 				val (x, y) = renderState.viewerToRenderPoint(width / 2.0, height / 2.0)
 				SamPrompt().addPoint(x, y, SamPointLabel.FOREGROUND)
 			}
 
-			SamSliceInfo(renderState, mask, interpolationPrompt, null, false).also {
-                SamEncoder.cache.load(renderState)
+			/* the view changed, but the slice at this depth did not; carry its state over */
+			SamSliceInfo(renderState, mask, interpolationPrompt, cachedSliceInfo?.sliceInfo, cachedSliceInfo?.locked ?: false).also {
+				when (priority) {
+					EncodePriority.IMMEDIATE -> SamEncoder.cache.request(renderState)
+					EncodePriority.EAGER -> SamEncoder.cache.load(renderState)
+				}
 				samSliceCache[depth] = it
 			}
 		}
+        interpolantImg?.shutdown?.invoke()
 		return newSliceInfo
+	}
+
+	/**
+	 * Return a new global to viewer transform translated by [dz] relative to the [initialGlobalToViewerTransform]
+     */
+	private fun ShapeInterpolationController<*>.translateInitialViewerDepth(dz: Double): AffineTransform3D {
+		val initialGlobalToViewer = initialGlobalToViewerTransform!!
+		return initialGlobalToViewer.copy()
+			.preConcatenate(Translation3D(0.0, 0.0, dz))
+			.preConcatenate(initialGlobalToViewer.inverse())
 	}
 
 	private fun ShapeInterpolationController<*>.calculateGlobalToViewerTransformAtDepth(depth: Double): AffineTransform3D {
@@ -593,20 +657,20 @@ class ShapeInterpolationMode<D : IntegerType<D>>(val controller: ShapeInterpolat
 					val depthPercent = (depth - firstDepth) / distance
 					val firstMaskTransform = first.mask.initialGlobalToViewerTransform
 					val secondMaskTransform = second.mask.initialGlobalToViewerTransform
-					SimilarityTransformInterpolator(firstMaskTransform, secondMaskTransform).get(depthPercent)
+					SimilarityTransformInterpolator(firstMaskTransform, secondMaskTransform).scaleInvariantGet(depthPercent)
 				}
 
 				first != null -> {
 					first.mask.initialGlobalToViewerTransform.let {
 						val prevDepth = depthAt(first.globalTransform)
-						it.copy().apply { translate(0.0, 0.0, prevDepth - depth) }
+						it.copy().concatenate(translateInitialViewerDepth(prevDepth - depth))
 					}
 				}
 
 				second != null -> {
 					second.mask.initialGlobalToViewerTransform.let {
 						val nextDepth = depthAt(second.globalTransform)
-						it.copy().apply { translate(0.0, 0.0, nextDepth - depth) }
+						it.copy().concatenate(translateInitialViewerDepth(nextDepth - depth))
 					}
 				}
 
@@ -723,8 +787,11 @@ internal fun RenderUnitState.viewerToRenderPoint(screenX: Double, screenY: Doubl
 		width.toDouble(),
 		height.toDouble()
 	)
-	val x = (screenX * screenScaleFactor).toFloat().coerceIn(0f, width.toFloat())
-	val y = (screenY * screenScaleFactor).toFloat().coerceIn(0f, height.toFloat())
+	/* clamp to the rendered image, not the viewer */
+	val renderWidth = ceil(width * screenScaleFactor).toFloat()
+	val renderHeight = ceil(height * screenScaleFactor).toFloat()
+	val x = (screenX * screenScaleFactor).toFloat().coerceIn(0f, renderWidth - 1)
+	val y = (screenY * screenScaleFactor).toFloat().coerceIn(0f, renderHeight - 1)
 	return x to y
 }
 
@@ -747,7 +814,7 @@ enum class PromptFromInterpolant {
  * @param renderState
  * @return
  */
-internal fun IntervalView<UnsignedLongType>.getInterpolantPrompt(vararg promptStyles: PromptFromInterpolant = arrayOf(BOX), renderState: RenderUnitState? = null): SamPrompt {
+private fun IntervalView<UnsignedLongType>.getInterpolantBasePrompt(vararg promptStyles: PromptFromInterpolant = arrayOf(BOX), renderState: RenderUnitState? = null): SamPrompt {
 	val prompt = SamPrompt()
 	val styles = promptStyles.takeUnless { it.isEmpty() } ?: arrayOf(BOX)
 	for (style in styles) {
@@ -778,6 +845,32 @@ internal fun IntervalView<UnsignedLongType>.getInterpolantPrompt(vararg promptSt
 					}
 				}
 			}
+		}
+	}
+	return prompt
+}
+
+/**
+ * Get a SamPrompt for a given interpolant. If a specific [SamAutoInterpolantStyle] is provided,
+ * it will be used. By default [SamAutoInterpolantStyle.AUTO] will be used, which aggregates
+ * multiple prompts to later be decided during decoding.
+ *
+ * @param style to prefer for SamAutoInterpolation
+ * @param renderState
+ * @return
+ */
+internal fun IntervalView<UnsignedLongType>.getInterpolantPrompt(
+	style: SamAutoInterpolantStyle,
+	renderState: RenderUnitState
+): SamPrompt {
+	val prompt = when (style) {
+		SamAutoInterpolantStyle.BOX -> getInterpolantBasePrompt(BOX, renderState = renderState)
+		SamAutoInterpolantStyle.DISTANCE_POINTS -> getInterpolantBasePrompt(DISTANCE_POINTS, renderState = renderState)
+		SamAutoInterpolantStyle.AUTO -> {
+			val boxPrompt = getInterpolantBasePrompt(BOX, renderState = renderState)
+			val distancePointsPrompt = getInterpolantBasePrompt(DISTANCE_POINTS, renderState = renderState)
+			val boxAndDistPrompt = listOf( boxPrompt, distancePointsPrompt)
+			MultipleChoicePrompt(boxAndDistPrompt)
 		}
 	}
 	return prompt
@@ -854,30 +947,30 @@ internal class SamSliceCache : HashMap<Float, SamSliceInfo>() {
 		remove(key)
 	}
 
+	/* a slice keeps its mask after its entry is replaced or removed; the controller shuts slice masks down */
+	private fun SamSliceInfo.shutdownUnlessSliceMask() {
+		if (sliceInfo?.mask !== mask)
+			mask.shutdown?.run()
+	}
+
 	override fun clear() {
-		values.forEach {
-			it.mask.shutdown?.run()
-		}
+		values.forEach { it.shutdownUnlessSliceMask() }
 		super.clear()
 	}
 
 	override fun remove(key: Float): SamSliceInfo? {
-		return super.remove(key)?.also {
-			it.mask.shutdown?.run()
-		}
+		return super.remove(key)?.also { it.shutdownUnlessSliceMask() }
 	}
 
 	override fun remove(key: Float, value: SamSliceInfo): Boolean {
 		return if (super.remove(key, value)) {
-			value.mask.shutdown?.run()
+			value.shutdownUnlessSliceMask()
 			true
 		} else false
 	}
 
 	override fun put(key: Float, value: SamSliceInfo): SamSliceInfo? {
-		return super.put(key, value)?.also {
-			it.mask.shutdown?.run()
-		}
+		return super.put(key, value)?.also { it.shutdownUnlessSliceMask() }
 	}
 }
 

@@ -26,6 +26,7 @@ import org.janelia.saalfeldlab.fx.actions.ActionSet.Companion.installActionSet
 import org.janelia.saalfeldlab.fx.actions.ActionSet.Companion.removeActionSet
 import org.janelia.saalfeldlab.fx.actions.painteraActionSet
 import org.janelia.saalfeldlab.fx.extensions.*
+import org.janelia.saalfeldlab.bdv.fx.viewer.ViewerPanelFX
 import org.janelia.saalfeldlab.fx.ortho.OrthogonalViews.ViewerAndTransforms
 import org.janelia.saalfeldlab.fx.ui.ModeToolActionBar
 import org.janelia.saalfeldlab.fx.util.InvokeOnJavaFXApplicationThread
@@ -51,6 +52,8 @@ interface ControlMode {
 
 	val allowedActions: AllowedActions
 	val statusProperty: StringProperty
+
+	val modeSettings: ObservableList<ModeSetting>
 
 	companion object {
 		internal val keyAndMouseBindings = KeyAndMouseBindings(PainteraBaseKeys.namedCombinationsCopy())
@@ -91,7 +94,11 @@ interface ToolMode : SourceMode {
 	var activeToolProperty: ObjectProperty<Tool?>
 	var activeTool: Tool?
 
-	val actionBar: ModeToolActionBar
+	/**
+	 * One bar per window showing this mode's viewers. A JavaFX node has a single parent, so a shared bar
+	 * would be moved out of the main window when a viewer is detached, rather than shown in both.
+	 */
+	val actionBars: MutableMap<ModeToolActionBar, Subscription>
 
 	/**
 	 * Subscriptions that should be unsubscribed from when [exit] is called.
@@ -115,6 +122,7 @@ interface ToolMode : SourceMode {
 
 	override fun exit() {
 		super.exit()
+		actionBars.keys.toList().forEach { disposeToolBar(it) }
 		subscriptions?.unsubscribe()
 		subscriptions = null
 		runBlocking {
@@ -140,8 +148,14 @@ interface ToolMode : SourceMode {
 				/* If the mode was changed before we can activate, switch to null */
 				val activeMode = paintera.baseView.activeModeProperty.value
 				activeTool = when {
-					activeMode != this@ToolMode -> null // wrong mode
-					tool?.isValidProperty?.value == false -> null // tool is not currently valid
+					activeMode != this@ToolMode -> {
+						LOG.info { "$tool is not valid for the active mode ${activeMode}, not activating" }
+						null
+					}
+					tool?.isValidProperty?.value == false -> {
+						LOG.info { "$tool is not currently valid, not activating" }
+						null
+					}
 					else -> tool?.also {
 						it.activate()
 						LOG.debug { "Activated $it" }
@@ -159,20 +173,32 @@ interface ToolMode : SourceMode {
 		}
 	}
 
-	private fun showToolBars(show: Boolean = true) {
+	private fun showToolBars(show: Boolean = true) = actionBars.keys.forEach { actionBar ->
 		actionBar.isVisible = show
 		actionBar.isManaged = show
 	}
 
-	fun bindTogglesForActiveTool() {
+	/** Run [action] against each bar. */
+	fun forEachToolBar(action: (ModeToolActionBar) -> Unit) = actionBars.keys.toList().forEach(action)
+
+	/** Show or hide the mode tool bar groups */
+	fun showModeToolBarGroups(show: Boolean) = forEachToolBar { actionBar ->
+		actionBar.showGroup(actionBar.modeActionsGroup, show)
+		actionBar.showGroup(actionBar.modeToolsGroup, show)
+	}
+
+	/** Clear the tool selection on each tool bar, without switching tools. */
+	fun clearToolBarSelection() = forEachToolBar { it.modeToolsGroup.selectToggle(null) }
+
+	private fun bindTogglesForActiveTool(actionBar: ModeToolActionBar): Subscription {
 		var prevActiveToolSubscription = AtomicReference<Subscription?>(null)
-		actionBar.modeToolsGroup.apply {
-			subscriptions += selectedToggleProperty().subscribe { _, selected ->
+		return actionBar.modeToolsGroup.run {
+			val toggleSubscription = selectedToggleProperty().subscribe { _, selected ->
 				selected?.let {
 					(it.userData as? Tool)?.let { tool ->
 						if (activeTool != tool) {
 							val requiresActiveViewer = (it.properties.getOrDefault(REQUIRES_ACTIVE_VIEWER, false) as? Boolean) == true
-							if (requiresActiveViewer && paintera.baseView.currentFocusHolder.get() == null) {
+							if (requiresActiveViewer && requiresViewerSelection) {
 								selectViewerBefore {
 									switchTool(tool)
 								}
@@ -187,7 +213,7 @@ interface ToolMode : SourceMode {
 			}
 
 			/* when the active tool changes, update the toggle to reflect the active tool */
-			subscriptions += activeToolProperty.subscribe { tool ->
+			val activeToolSubscription = activeToolProperty.subscribe { tool ->
 				tool?.let { newTool ->
 					toggles.firstOrNull { it.userData == newTool }?.let { toggleForTool -> selectToggle(toggleForTool) }
 					val toolActionSets = newTool.actionSets.toList()
@@ -196,23 +222,39 @@ interface ToolMode : SourceMode {
 							prev?.unsubscribe()
 							actionBar.addActionSets(toolActionSets, actionBar.toolActionsGroup)
 						}
-						subscriptions += prevActiveToolSubscription.get()
+						/* mode action buttons are built once, so their verify against the active tool needs to be manually revalidated */
+						actionBar.revalidate()
 					}
 				}
 			}
+			toggleSubscription.and(activeToolSubscription).and { prevActiveToolSubscription.get()?.unsubscribe() }
 		}
 	}
 
-	fun createToolBar(): ModeToolActionBar = actionBar.apply {
-		/* Add modeTools to toolbar */
-		subscriptions += addToolBarItems(tools.filterIsInstance<ToolBarItem>().toList(), modeToolsGroup)
-
-		/* add modeActions toolbar*/
-		subscriptions += addActionSets(activeViewerActions.toList(), modeActionsGroup)
-
-		/* When the selected tool toggle changes, switch to that tool (if we aren't already) or default if unselected only */
-		bindTogglesForActiveTool()
+	/**
+	 * Build a bar for a window that shows this mode. Each call returns a new bar; pair it with
+	 * [disposeToolBar] when the window hosting it goes away.
+	 */
+	fun createToolBar(): ModeToolActionBar = ModeToolActionBar().apply {
+		actionBars[this] =
+			/* Add modeTools to toolbar */
+			addToolBarItems(tools.filterIsInstance<ToolBarItem>().toList(), modeToolsGroup)
+				/* add modeActions toolbar*/
+				.and(addActionSets(activeViewerActions.toList(), modeActionsGroup))
+				/* When the selected tool toggle changes, switch to that tool (if we aren't already) or default if unselected only */
+				.and(bindTogglesForActiveTool(this))
 	}
+
+	fun disposeToolBar(actionBar: ModeToolActionBar) {
+		actionBars.remove(actionBar)?.unsubscribe()
+	}
+
+	/**
+	 * Whether the user should be asked which viewer to act in. Only relevant for triggers with no viewer context,
+	 * e.g. a toolbar button; the focused viewer is just whichever one the mouse was last over.
+	 */
+	val requiresViewerSelection: Boolean
+		get() = paintera.baseView.orthogonalViews().views().count { it.isVisible } > 1
 
 	/**
 	 * Prompt the user to select a viewer prior to executing [afterViewerIsSelected].
@@ -343,11 +385,17 @@ interface ToolMode : SourceMode {
 	}
 
 	fun disableUnfocusedViewers() {
+		val activeViewer = activeViewerProperty.get()?.viewer() ?: run {
+			LOG.warn { "No active viewer; not disabling the unfocused viewers" }
+			return
+		}
+		disableViewersExcept(activeViewer)
+	}
+
+	fun disableViewersExcept(activeViewer: ViewerPanelFX) {
 		val orthoViews = paintera.baseView.orthogonalViews()
-		activeViewerProperty.get()?.viewer() ?: return
 		orthoViews.views()
-			.stream()
-			.filter { activeViewerProperty.get()?.viewer()!! != it }
+			.filter { it != activeViewer }
 			.forEach { orthoViews.disableView(it) }
 	}
 
@@ -362,6 +410,9 @@ interface ToolMode : SourceMode {
 }
 
 abstract class AbstractSourceMode : SourceMode {
+
+	override val modeSettings: ObservableList<ModeSetting> = FXCollections.observableArrayList()
+
 	final override val activeSourceStateProperty = SimpleObjectProperty<SourceState<*, *>?>()
 	final override val activeViewerProperty = SimpleObjectProperty<ViewerAndTransforms?>()
 
@@ -441,7 +492,7 @@ abstract class AbstractToolMode : AbstractSourceMode(), ToolMode {
 	final override var activeToolProperty: ObjectProperty<Tool?> = SimpleObjectProperty<Tool?>()
 	final override var activeTool by activeToolProperty.nullable()
 
-	override val actionBar: ModeToolActionBar = ModeToolActionBar()
+	override val actionBars: MutableMap<ModeToolActionBar, Subscription> = LinkedHashMap()
 	override var subscriptions: Subscription? = null
 
 	override val statusProperty: StringProperty = SimpleStringProperty()

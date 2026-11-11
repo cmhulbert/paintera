@@ -20,7 +20,8 @@ private fun getCachePath(groupKey: String?, cacheKey : String) = Paths.get(Paint
 enum class PainteraCache(groupKey : String?, private val cacheKey : String) {
 	RECENT_PROJECTS(RECENT_CACHE_DIR, "projects"),
 	RECENT_CONTAINERS(RECENT_CACHE_DIR, "containers"),
-	RECENT_EXPORT_LOCATIONS(RECENT_CACHE_DIR, "export_containers");
+	RECENT_EXPORT_LOCATIONS(RECENT_CACHE_DIR, "export_containers"),
+	RECENT_METRICS_EXPORT_DIRECTORIES(RECENT_CACHE_DIR, "metrics_export_directories");
 
 	val cachePath: Path = getCachePath(groupKey, cacheKey)
 
@@ -38,10 +39,35 @@ enum class PainteraCache(groupKey : String?, private val cacheKey : String) {
 			return emptyList()
 		}
 	}
+	/**
+	 * Drop every entry whose canonical form matches [entry].
+	 *
+	 * Rows are shown in canonical form while the cache holds whatever was written.
+     * e.g. an exact comparison would miss `/x/y.n5` against `file:/x/y.n5`.
+	 */
+	fun removeEntry(entry: String) {
+		val lines = readLines().takeUnless { it.isEmpty() } ?: return
+
+        val remaining = lines.filterNot { line ->
+            entry.canonicalOrNull() == line.canonicalOrNull()
+        }
+        /* no change, short circuit */
+		if (remaining.size == lines.size)
+			return
+		try {
+			cachePath.createParentDirectories()
+			cachePath.writeLines(remaining)
+			LOG.debug { "Removed $entry from $cacheKey" }
+		} catch (e: IOException) {
+			LOG.error(e) { "Caught exception when trying to remove $entry from file at $cacheKey" }
+		}
+	}
+
 	fun appendLine(line : String, maxNumLines : Int = 10) {
+		val canonicalLine = N5Helpers.canonicalString(line)
 		val lines: MutableList<String> = readLines().toMutableList().apply {
-			remove(line)
-			add(line)
+			removeAll { it.canonicalOrNull() == canonicalLine }
+			add(canonicalLine)
 		}
 		try {
 			LOG.debug { "Writing lines to $cacheKey: $lines" }
@@ -56,6 +82,9 @@ enum class PainteraCache(groupKey : String?, private val cacheKey : String) {
 
 		private val LOG = KotlinLogging.logger { }
 
+		/** the canonical form of a cached line, or null if it cannot be parsed as a URI */
+		private fun String.canonicalOrNull(): String? = runCatching { N5Helpers.canonicalString(this) }.getOrNull()
+
 		@JvmStatic
 		fun readLines(cache: PainteraCache) = cache.readLines()
 
@@ -64,17 +93,12 @@ enum class PainteraCache(groupKey : String?, private val cacheKey : String) {
 
 		private fun PainteraCache.asUris(): List<URI> = readLines()
 			.reversed()
-			.mapNotNull { recentString ->
-				val stringAsUri =
-					this.runCatching { URI.create(recentString).takeIf { uri -> uri.isAbsolute } }.getOrNull()
-				stringAsUri ?: this.runCatching { URI("file", recentString, null) }.getOrNull()
-			}
+			.mapNotNull { recentString -> runCatching { URI(N5Helpers.canonicalString(recentString)) }.getOrNull() }
 
-		fun PainteraCache.distinctCanonicalURIs() = asUris()
-			.distinctBy { recent -> N5Helpers.canonicalString(recent) }
+		fun PainteraCache.distinctCanonicalURIs() = asUris().distinct()
 
-		fun PainteraCache.distinctCanonicalStrings() = asUris()
-			.map { N5Helpers.canonicalString(it) }
+		fun PainteraCache.distinctDisplayStrings() = asUris()
+			.map { N5Helpers.displayString(it) }
 			.distinct()
 
 		private val DEPRECATED_MAPPINGS = mapOf(

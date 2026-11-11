@@ -58,7 +58,7 @@ internal class ShapeInterpolationPaintBrushTool(activeSourceStateProperty: Simpl
 		}
 		//TODO Caleb: Don't like it, but otherwise the status text shows a temp label. Do better
 		super.deactivate()
-		setCurrentLabel(mode.controller.lastSelectedId)
+		setCurrentLabel(mode.controller.targetId)
 		setCurrentLabel(mode.controller.interpolationId)
 
 	}
@@ -92,7 +92,6 @@ internal class ShapeInterpolationPaintBrushTool(activeSourceStateProperty: Simpl
 					/* On click, generate a new mask, */
 					(activeSourceStateProperty.get()?.dataSource as? MaskedSource<*, *>)?.let { source ->
 						paintClickOrDrag!!.let { paintController ->
-							source.resetMasks(false)
 							val mask = controller.getMask()
 							mask.pushNewImageLayer()
 							paintController.provideMask(mask)

@@ -6,11 +6,14 @@ import javafx.application.Platform
 import javafx.beans.Observable
 import javafx.beans.property.ObjectProperty
 import javafx.beans.property.SimpleObjectProperty
+import javafx.collections.FXCollections
 import javafx.event.EventHandler
 import javafx.geometry.Insets
 import javafx.geometry.Pos
 import javafx.scene.Node
 import javafx.scene.control.*
+import javafx.scene.input.Clipboard
+import javafx.scene.input.ClipboardContent
 import javafx.scene.control.ContentDisplay
 import javafx.scene.layout.*
 import javafx.stage.Window
@@ -22,9 +25,11 @@ import org.janelia.saalfeldlab.fx.TitledPanes
 import org.janelia.saalfeldlab.fx.extensions.addKeyAndScrollHandlers
 import org.janelia.saalfeldlab.fx.ui.Exceptions
 import org.janelia.saalfeldlab.fx.ui.NamedNode
-import org.janelia.saalfeldlab.fx.ui.NumberField
 import org.janelia.saalfeldlab.fx.ui.ObjectField
-import org.janelia.saalfeldlab.fx.undo.UndoFromEvents
+import org.janelia.saalfeldlab.fx.undo.EventDisplay
+import org.janelia.saalfeldlab.fx.undo.EventHistory
+import org.janelia.saalfeldlab.fx.undo.UndoFromEventsNode
+import org.janelia.saalfeldlab.fx.util.InvokeOnJavaFXApplicationThread
 import org.janelia.saalfeldlab.paintera.Constants
 import org.janelia.saalfeldlab.paintera.Style
 import org.janelia.saalfeldlab.paintera.addStyleClass
@@ -34,6 +39,7 @@ import org.janelia.saalfeldlab.paintera.control.assignment.FragmentSegmentAssign
 import org.janelia.saalfeldlab.paintera.control.assignment.action.AssignmentAction
 import org.janelia.saalfeldlab.paintera.control.assignment.action.Detach
 import org.janelia.saalfeldlab.paintera.control.assignment.action.Merge
+import org.janelia.saalfeldlab.paintera.control.lock.LockedSegmentsState
 import org.janelia.saalfeldlab.paintera.control.selection.SelectedIds
 import org.janelia.saalfeldlab.paintera.control.selection.SelectedSegments
 import org.janelia.saalfeldlab.paintera.data.DataSource
@@ -43,23 +49,29 @@ import org.janelia.saalfeldlab.paintera.meshes.SegmentMeshInfoList
 import org.janelia.saalfeldlab.paintera.meshes.managed.MeshManagerWithAssignmentForSegments
 import org.janelia.saalfeldlab.paintera.stream.HighlightingStreamConverter
 import org.janelia.saalfeldlab.paintera.stream.HighlightingStreamConverterConfigNode
+import org.janelia.saalfeldlab.paintera.ui.LabelIdConverter
+import org.janelia.saalfeldlab.paintera.ui.LabelIdsConverter
 import org.janelia.saalfeldlab.paintera.ui.dialogs.PainteraAlerts
+import org.kordamp.ikonli.fontawesome.FontAwesome
 import java.text.DecimalFormat
-import org.janelia.saalfeldlab.labels.Label.Companion as Imglib2Labels
+import java.util.concurrent.atomic.AtomicLong
 
 //TODO maybe rename this? Or make it subclass Pane/Node like the name indicates
-class LabelSourceStatePreferencePaneNode(
+class LabelSourceStatePreferencePaneNode @JvmOverloads constructor(
 	private val source: DataSource<*, *>,
 	private val composite: ObjectProperty<Composite<ARGBType, ARGBType>>,
 	private val converter: HighlightingStreamConverter<*>,
 	private val meshManager: MeshManagerWithAssignmentForSegments,
 	private val brushProperties: BrushProperties?,
+	private val lockedSegments: LockedSegmentsState? = null,
+	private val goToSegment: ((Long) -> Unit)? = null,
 ) {
 
 	private val stream = converter.stream
 	private val selectedSegments = stream.selectedSegments
 	private val selectedIds = selectedSegments.selectedIds
 	private val assignment = selectedSegments.assignment
+    private val assignmentHistory = (assignment as? FragmentSegmentAssignmentStateWithActionTracker)?.history
 
 	val node: Node
 		get() {
@@ -73,9 +85,9 @@ class LabelSourceStatePreferencePaneNode(
 
 			val nodes = arrayOf(
 				HighlightingStreamConverterConfigNode(converter).node,
-				SelectedIdsNode(selectedIds, assignment, selectedSegments).node,
+				SelectedIdsNode(selectedIds, assignment, selectedSegments, lockedSegments, goToSegment).node,
 				LabelSourceStateMeshPaneNode(source, meshManager, meshInfos).node,
-				AssignmentsNode(assignment).node,
+				assignmentHistory?.let { AssignmentsNode(it) },
 				when (source) {
 					is MaskedSource -> brushProperties?.let { MaskedSourceNode(source, brushProperties, meshManager::refreshMeshes).node }
 					else -> null
@@ -89,66 +101,124 @@ class LabelSourceStatePreferencePaneNode(
 		private val selectedIds: SelectedIds?,
 		private val assignment: FragmentSegmentAssignmentState?,
 		private val selectedSegments: SelectedSegments,
+		private val lockedSegments: LockedSegmentsState?,
+		private val goToSegment: ((Long) -> Unit)?,
 	) {
 
-		class SelectedSegmentsConverter(val selectedSegments: SelectedSegments) : StringConverter<SelectedSegments>() {
-			override fun toString(obj: SelectedSegments?): String {
-				return selectedSegments.segments.toArray().joinToString(",")
+		private inner class LockedSegmentCell : ListCell<Long>() {
+
+			private var segment: Long? = null
+
+			private val unlockButton = Buttons.withTooltip(null, "Unlock segment") {
+				segment?.let { lockedSegments?.unlock(it) }
+			}.apply {
+				addStyleClass(Style.UNLOCK_ICON)
 			}
 
-			override fun fromString(string: String?): SelectedSegments {
-				val lastFragmentSelection = selectedSegments.selectedIds.lastSelection
-				/* get fragments from segments and update */
-				string?.split(Regex("\\D+"))?.filter { it.isNotBlank() }
-					?.map { it.toLong() }
-					?.flatMap { selectedSegments.assignment.getFragments(it).toArray().asIterable() }
-					?.toLongArray()?.let { fragments ->
-						if (fragments.isEmpty()) {
-							selectedSegments.selectedIds.activateAlso(selectedSegments.selectedIds.lastSelection)
-							return@let
-						}
-						selectedSegments.selectedIds.activate(*fragments)
-						if (selectedSegments.selectedIds.isActive(lastFragmentSelection)) {
-							selectedSegments.selectedIds.activateAlso(lastFragmentSelection)
-						}
-					}
-				return selectedSegments
+			private val goToButton = Buttons.withTooltip(null, "Go to segment") {
+				segment?.let { goToSegment?.invoke(it) }
+			}.apply {
+				addStyleClass(Style.GO_TO_ICON)
+				isVisible = goToSegment != null
+				isManaged = goToSegment != null
+			}
+
+			private val idLabel = Label().apply { maxWidth = Double.MAX_VALUE }
+
+			private val row = HBox(5.0, idLabel, goToButton, unlockButton).apply {
+				alignment = Pos.CENTER_LEFT
+				HBox.setHgrow(idLabel, Priority.ALWAYS)
+			}
+
+			init {
+				addStyleClass("locked-segment-cell")
+			}
+
+			override fun updateItem(item: Long?, empty: Boolean) {
+				super.updateItem(item, empty)
+				segment = item.takeUnless { empty }
+				idLabel.text = segment?.toString()
+				graphic = row.takeIf { segment != null }
 			}
 		}
 
-		class SelectedFragmentsConverter(val selectedSegments: SelectedSegments) : StringConverter<SelectedSegments>() {
-			override fun toString(obj: SelectedSegments?): String {
-				val activeIds = selectedSegments.selectedIds.activeIds
-				val fragmentIds = TLongHashSet()
-				activeIds.forEach { id ->
-					val fragmentsForId = selectedSegments.assignment.getFragments(id)
-					if (fragmentsForId.contains(id)) {
-						// ID is both a segment and fragment ID; Fragment/Segment may or may not exist
-						fragmentIds.add(id)
-
-					}
-					true
+		private fun lockedSegmentsPane(locked: LockedSegmentsState): TitledPane {
+			val items = FXCollections.observableArrayList<Long>()
+			val listView = ListView(items).apply {
+				prefHeight = 150.0
+				setCellFactory { LockedSegmentCell() }
+				setOnMouseClicked { event ->
+					if (event.clickCount == 2)
+						selectionModel.selectedItem?.let { segment ->
+							val fragments = assignment?.getFragments(segment)?.toArray()?.takeIf { it.isNotEmpty() } ?: longArrayOf(segment)
+							selectedIds?.activate(*fragments)
+						}
 				}
-				return fragmentIds.toArray().joinToString(",")
 			}
-
-			override fun fromString(string: String?): SelectedSegments {
-				val lastFragmentSelection = selectedSegments.selectedIds.lastSelection
-				string?.split(Regex("\\D+"))?.filter { it.isNotBlank() }
-					?.map { it.toLong() }
-					?.toLongArray()?.let { fragments ->
-						if (fragments.isEmpty()) {
-							selectedSegments.selectedIds.activateAlso(selectedSegments.selectedIds.lastSelection)
-							return@let
-						}
-						selectedSegments.selectedIds.activate(*fragments)
-						if (selectedSegments.selectedIds.isActive(lastFragmentSelection)) {
-							selectedSegments.selectedIds.activateAlso(lastFragmentSelection)
-						}
+			return TitledPane("Locked Segments", listView).apply {
+				isExpanded = false
+				val update: (Observable) -> Unit = {
+					val segments = locked.lockedSegmentsCopy().sortedArray().toList()
+					InvokeOnJavaFXApplicationThread {
+						items.setAll(segments)
+						text = "Locked Segments (${segments.size})"
+						isVisible = segments.isNotEmpty()
+						isManaged = segments.isNotEmpty()
+						if (segments.isEmpty())
+							isExpanded = false
 					}
-				return selectedSegments
+				}
+				locked.addListener(update)
+				update(locked)
 			}
 		}
+
+		class SelectedSegmentsConverter(val selectedSegments: SelectedSegments) : LabelIdsConverter() {
+
+			override fun fromString(string: String?): LongArray {
+				val lastFragmentSelection = selectedSegments.selectedIds.lastSelection
+				val segments = super.fromString(string)
+				/* get fragments from segments and update */
+				val fragments = segments
+					.flatMap { selectedSegments.assignment.getFragments(it).toArray().asIterable() }
+					.toLongArray()
+				selectedSegments.selectedIds.activate(*fragments)
+				if (selectedSegments.selectedIds.isActive(lastFragmentSelection)) {
+					selectedSegments.selectedIds.activateAlso(lastFragmentSelection)
+				}
+				return segments
+			}
+		}
+
+		class SelectedFragmentsConverter(val selectedSegments: SelectedSegments) : LabelIdsConverter() {
+
+			companion object {
+				fun fragmentIds(selectedSegments: SelectedSegments): LongArray {
+					val fragmentIds = TLongHashSet()
+					selectedSegments.selectedIds.activeIds.forEach { id ->
+						val fragmentsForId = selectedSegments.assignment.getFragments(id)
+						if (fragmentsForId.contains(id)) {
+							// ID is both a segment and fragment ID; Fragment/Segment may or may not exist
+							fragmentIds.add(id)
+
+						}
+						true
+					}
+					return fragmentIds.toArray()
+				}
+			}
+
+			override fun fromString(string: String?): LongArray {
+				val lastFragmentSelection = selectedSegments.selectedIds.lastSelection
+				val fragments = super.fromString(string)
+				selectedSegments.selectedIds.activate(*fragments)
+				if (selectedSegments.selectedIds.isActive(lastFragmentSelection)) {
+					selectedSegments.selectedIds.activateAlso(lastFragmentSelection)
+				}
+				return fragments
+			}
+		}
+
 
 		val node: Node
 			get() {
@@ -175,41 +245,72 @@ class LabelSourceStatePreferencePaneNode(
 				grid.columnConstraints += ColumnConstraints().also { it.hgrow = Priority.NEVER }
 
 
-				val selectedSegmentsProperty = SimpleObjectProperty(selectedSegments)
+				/* the field values are the id arrays themselves, so the fields render and copy them without any
+				 * help from here; SelectedSegments is not usable as the value because it is mutated in place and
+				 * so never triggers a change invalidation */
+				val segmentIdsProperty = SimpleObjectProperty(selectedSegments.segments.toArray())
+				val fragmentIdsProperty = SimpleObjectProperty(SelectedFragmentsConverter.fragmentIds(selectedSegments))
+
 				val selectedSegmentsConverter = SelectedSegmentsConverter(selectedSegments)
-				val segmentsField = ObjectField<SelectedSegments, ObjectProperty<SelectedSegments>>(
-					selectedSegmentsProperty,
+				val segmentsField = ObjectField(
+					segmentIdsProperty,
 					selectedSegmentsConverter,
+					interceptCopyTextField { selectedSegmentsConverter.toString(segmentIdsProperty.value) },
 					ObjectField.SubmitOn.ENTER_PRESSED,
 					ObjectField.SubmitOn.FOCUS_LOST,
 				)
 
 				val selectedFragmentsConverter = SelectedFragmentsConverter(selectedSegments)
-				val fragmentsField = ObjectField<SelectedSegments, ObjectProperty<SelectedSegments>>(
-					selectedSegmentsProperty,
+				val fragmentsField = ObjectField(
+					fragmentIdsProperty,
 					selectedFragmentsConverter,
+					interceptCopyTextField { selectedFragmentsConverter.toString(fragmentIdsProperty.value) },
 					ObjectField.SubmitOn.ENTER_PRESSED,
-					ObjectField.SubmitOn.FOCUS_LOST
+					ObjectField.SubmitOn.FOCUS_LOST,
 				)
 
-				val lastSelectionField = NumberField.longField(
-					selectedSegments.selectedIds.lastSelection,
-					{ it >= 0 && it.toULong() < Imglib2Labels.MAX_ID.toULong() },
+				/* For large numbers of IDs (the test dataset I used had ~70k) selected all at once, just
+				 * rendering every id as a string in the text field far too slow.
+				 * This solution lets the rendered string be shortened in some way, while intercepting the
+				 * clipboard copy content, so all entries can still be copied.
+				 * Editing the field still behaves, but may be rendered after if the text is too long. */
+				segmentsField.displayConverter = { renderIds(it) }
+				fragmentsField.displayConverter = { renderIds(it) }
+
+				val lastSelectionField = ObjectField(
+					SimpleObjectProperty(selectedSegments.selectedIds.lastSelection),
+					LabelIdConverter(),
 					ObjectField.SubmitOn.ENTER_PRESSED,
 					ObjectField.SubmitOn.FOCUS_LOST
 				)
 				lastSelectionField.valueProperty().addListener { _, _, newId ->
-					val activeFragment = newId.toLong()
+					val activeFragment = newId
+					/* the field was updated from the selection, not edited */
+					if (activeFragment == selectedSegments.selectedIds.lastSelection)
+						return@addListener
 					if (selectedSegments.selectedIds.isActive(activeFragment))
 						selectedSegments.selectedIds.activateAlso(activeFragment)
 					else
 						selectedSegments.selectedIds.activate(activeFragment)
 				}
 
+				/* generating a string from a very large selection can be slow, do it off the UI thread, and just provide it
+				* to the UI thread when done. However, we need to ensure earlier, slower requests are not applied if
+				* superseded by a new, faster request.  */
+				val selectionTextGeneration = AtomicLong()
 				selectedSegments.addListener { _ ->
-					segmentsField.textField.text = selectedSegmentsConverter.toString(selectedSegments)
-					fragmentsField.textField.text = selectedFragmentsConverter.toString(selectedSegments)
-					lastSelectionField.textField.text = selectedSegments.selectedIds.lastSelection.toString()
+					val generation = selectionTextGeneration.incrementAndGet()
+					val segmentIds = selectedSegments.segments.toArray()
+					val fragmentIds = SelectedFragmentsConverter.fragmentIds(selectedSegments)
+					val lastSelection = selectedSegments.selectedIds.lastSelection
+					InvokeOnJavaFXApplicationThread {
+						/* a large selection can be collected after a smaller, newer one; don't let it overwrite */
+						if (generation == selectionTextGeneration.get()) {
+							segmentIdsProperty.value = segmentIds
+							fragmentIdsProperty.value = fragmentIds
+							lastSelectionField.value = lastSelection
+						}
+					}
 				}
 
 				val activeFragmentsToolTip = Tooltip()
@@ -232,6 +333,10 @@ class LabelSourceStatePreferencePaneNode(
 				grid.add(fragmentsField.textField, 1, 1)
 				grid.add(segmentsField.textField, 1, 2)
 				grid.columnConstraints += ColumnConstraints().also { it.hgrow = Priority.ALWAYS }
+
+				grid.add(copyToClipboardButton("Copy all active fragment ids") { selectedFragmentsConverter.toString(fragmentIdsProperty.value) }, 2, 1)
+				grid.add(copyToClipboardButton("Copy all active segment ids") { selectedSegmentsConverter.toString(segmentIdsProperty.value) }, 2, 2)
+				grid.columnConstraints += ColumnConstraints().also { it.hgrow = Priority.NEVER }
 
 
 				val lastSelectionHelp = Button().apply {
@@ -275,9 +380,10 @@ class LabelSourceStatePreferencePaneNode(
 						}.showAndWait()
 					}
 				}
-				grid.add(lastSelectionHelp, 2, 0)
-				grid.add(fragmentSelectionHelp, 2, 1)
-				grid.add(segmentSelectionHelp, 2, 2)
+				grid.add(lastSelectionHelp, 3, 0)
+				grid.add(fragmentSelectionHelp, 3, 1)
+				grid.add(segmentSelectionHelp, 3, 2)
+                lockedSegments?.let { grid.add(lockedSegmentsPane(it), 0, 3, 4, 1) }
 				grid.columnConstraints += ColumnConstraints().also { it.hgrow = Priority.NEVER }
 
 				val helpDialog = PainteraAlerts.alert(Alert.AlertType.INFORMATION, true).apply {
@@ -320,14 +426,16 @@ class LabelSourceStatePreferencePaneNode(
 				Active fragments (and the containing segments) will be highlighted in the 2D cross-sections and rendered
 				in the 3D viewer. All segments that contain the specified fragments will also be selected.
 				If the current Last Selection ID is not one of the listed Fragment Selection IDs, then
-				the last fragment specified will be used for the Last Selection ID. 
+				the first fragment specified will be used for the Last Selection ID.
+				IDs are separated by commas or newlines; an entry that is not a whole number is ignored.
 			""".trimIndent()
 
 			private val SEGMENT_SELECTION_DIALOG_DESCRIPTION = """
 				Active segments (and all contained fragments) will be highlighted in the 2D cross-sections and rendered
 				in the 3D viewer. When manually specified, all fragments contained by the selected fragments will also be selected.
-				If the current last selection is not part of the specified selected segment(s), the resulting last fragment will be used
-				for the Last Selection ID.
+				If the current last selection is not part of the specified selected segment(s), a fragment of the first specified
+				segment will be used for the Last Selection ID.
+				IDs are separated by commas or newlines; an entry that is not a whole number is ignored.
 			""".trimIndent()
 
 			private val DESCRIPTION = """
@@ -339,49 +447,26 @@ class LabelSourceStatePreferencePaneNode(
 		}
 	}
 
-	private class AssignmentsNode(private val assignments: FragmentSegmentAssignmentState) {
+	private class AssignmentsNode(assignmentHistory: EventHistory<AssignmentAction>) : TitledPane() {
 
-		val node: Node?
-			get() {
-				return if (assignments is FragmentSegmentAssignmentStateWithActionTracker) {
-					val title = { action: AssignmentAction ->
-						when (action.type) {
-							AssignmentAction.Type.MERGE -> {
-								(action as Merge).let { "M: ${it.fromFragmentId} ${it.intoFragmentId} (${it.segmentId})" }
-							}
-
-							AssignmentAction.Type.DETACH -> {
-								(action as Detach).let { "D: ${it.fragmentId} ${it.fragmentFrom}" }
-							}
-
-							else -> "UNSUPPORTED ACTION"
-						}
-					}
-					val undoPane = UndoFromEvents.withUndoRedoButtons(
-						assignments.events(),
-						title
-					)
-					{ Labels.withTooltip("$it") }
-
-					val tpGraphics = HBox(
-						Label("Assignments"),
-						NamedNode.bufferNode()
-					).also { it.alignment = Pos.CENTER }
-
-					TitledPane(null, undoPane).apply {
-						isExpanded = false
-						graphic = tpGraphics
-						contentDisplay = ContentDisplay.GRAPHIC_ONLY
-						alignment = Pos.CENTER_RIGHT
-						tooltip = null /* TODO */
-					}
-				} else
-					null
+		init {
+			text = null
+			content = object : UndoFromEventsNode<AssignmentAction>(assignmentHistory, ASSIGNMENT_DISPLAY) {
+                override fun confirmDeleteAll() = askDeleteAssignmentsAlert()
+            }
+			graphic = HBox().apply {
+				alignment = Pos.CENTER
+				children += Label("Assignments")
+				children += NamedNode.bufferNode()
 			}
+			isExpanded = false
+			contentDisplay = ContentDisplay.GRAPHIC_ONLY
+			alignment = Pos.CENTER_RIGHT
+			tooltip = null /* TODO */
+		}
+    }
 
-	}
-
-	private class MaskedSourceNode(
+    private class MaskedSourceNode(
 		private val source: DataSource<*, *>,
 		private val brushProperties: BrushProperties,
 		private val refreshMeshes: () -> Unit,
@@ -468,6 +553,17 @@ class LabelSourceStatePreferencePaneNode(
 
 	companion object {
 		private val LOG = KotlinLogging.logger { }
+
+        private val ASSIGNMENT_DISPLAY = EventDisplay.defaultDisplay<AssignmentAction>(
+            title = { action ->
+                when (action) {
+                    is Merge -> "M: ${action.fromFragmentId} ${action.intoFragmentId} (${action.segmentId})"
+                    is Detach -> "D: ${action.fragmentId} ${action.fragmentFrom}"
+                    else -> "UNSUPPORTED ACTION"
+                }
+            }
+        )
+
 		fun askForgetCanvasAlert(source: MaskedSource<*, *>, owner: Window? = null) {
 			if (askForgetCanvasAlert()) {
 				try {
@@ -490,5 +586,40 @@ class LabelSourceStatePreferencePaneNode(
 			.showAndWait()
 			.filter { ButtonType.OK == it }
 			.isPresent
+
+        private fun askDeleteAssignmentsAlert() = PainteraAlerts.confirmation("_Delete", "_Cancel").apply {
+            headerText = "Delete all uncommitted assignments for this source?"
+            contentText = "The assignments stored in the Paintera project will be removed. Assignments already committed are not affected."
+        }
+			.showAndWait()
+			.filter { ButtonType.OK == it }
+			.isPresent
+
 	}
 }
+private const val MAX_DISPLAYED_IDS = 100
+
+/** the leading [MAX_DISPLAYED_IDS] of [ids], marked with how many were left out */
+private fun renderIds(ids: LongArray): String {
+	if (ids.size <= MAX_DISPLAYED_IDS)
+		return ids.joinToString(",")
+	return ids.take(MAX_DISPLAYED_IDS).joinToString(",") + ", … +${ids.size - MAX_DISPLAYED_IDS} more"
+}
+
+/** a field whose displayed text may be abridged; selecting all of it copies [replacementText] instead */
+private fun interceptCopyTextField(replacementText: () -> String) = object : TextField() {
+	override fun copy() {
+		val replacement = replacementText()
+		if (selectedText == text && text != replacement)
+			Clipboard.getSystemClipboard().setContent(ClipboardContent().apply { putString(replacement) })
+		else
+			super.copy()
+	}
+}
+
+/** copies [wholeText] rather than what the field shows, which may be shortened */
+private fun copyToClipboardButton(description: String, wholeText: () -> String) =
+	Buttons.withTooltip(null, description) {
+		val content = ClipboardContent().also { it.putString(wholeText()) }
+		Clipboard.getSystemClipboard().setContent(content)
+	}.apply { addStyleClass(Style.fontAwesome(FontAwesome.COPY)) }
