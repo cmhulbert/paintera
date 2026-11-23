@@ -32,8 +32,7 @@
 
 		<!--package properties -->
 		<package-name>org.janelia.saalfeldlab.paintera</package-name>
-		<main-class>org.janelia.saalfeldlab.paintera.Paintera</main-class>
-		<preloader-class>org.janelia.saalfeldlab.paintera.ui.PainteraSplashScreen</preloader-class>
+		<main-class>org.janelia.saalfeldlab.paintera.PainteraKt</main-class>
 		<license.licenseName>GNU General Public License v2.0</license.licenseName>
 		<license.copyrightOwners>Philipp Hanslovsky, Stephan Saalfeld</license.copyrightOwners>
 		<!--macos signing default (empty unless -Pmacos-sign)-->
@@ -681,9 +680,6 @@
 						</goals>
 						<configuration>
 							<includeScope>runtime</includeScope>
-							<!-- The JavaFX libraries are bundled into the custom JVM, so we don't want to duplicate
-							them in the bundled app and installer. This command skips all of the JavaFX by groupId. -->
-							<excludeGroupIds>org.openjfx</excludeGroupIds>
 						</configuration>
 					</execution>
 				</executions>
@@ -788,42 +784,14 @@
 				<groupId>org.openjfx</groupId>
 				<artifactId>javafx-maven-plugin</artifactId>
 				<version>0.0.8</version>
+				<configuration>
+					<runtimePathOption>CLASSPATH</runtimePathOption>
+				</configuration>
 				<executions>
 					<execution>
 						<id>default-cli</id>
 						<configuration>
 							<mainClass>${main-class}</mainClass>
-							<options>
-								<option>-Djavafx.preloader=org.janelia.saalfeldlab.paintera.ui.PainteraSplashScreen</option>
-								<option>--add-opens=javafx.base/javafx.util=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.base/javafx.event=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.base/javafx.beans.property=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.base/com.sun.javafx.binding=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.base/com.sun.javafx.event=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/javafx.scene=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/javafx.stage=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/javafx.geometry=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/javafx.animation=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/javafx.scene.input=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/javafx.scene.image=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.prism=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.geom=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.image=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.scene=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.stage=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.perf=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.cursor=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.tk=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.scene.traversal=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.geom.transform=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.scenario.animation=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.scenario.animation.shared=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.scenario.effect=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.sg.prism=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.application=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.prism.paint=ALL-UNNAMED</option>
-								<option>--add-exports=javafx.controls/com.sun.javafx.scene.control=ALL-UNNAMED</option>
-							</options>
 							<commandlineArgs>${paintera.commandline.args}</commandlineArgs>
 							<includePathExceptionsInClasspath>true</includePathExceptionsInClasspath>
 						</configuration>
@@ -831,38 +799,10 @@
 					<execution>
 						<id>debug</id>
 						<configuration>
-							<mainClass>org.janelia.saalfeldlab.paintera.Paintera</mainClass>
+							<mainClass>${main-class}</mainClass>
 							<options>
 								<option>-Dglass.disableGrab=true</option>
 								<option>-agentlib:jdwp=transport=dt_socket,server=n,address=localhost:5005,suspend=y</option>
-								<option>--add-opens=javafx.base/javafx.util=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.base/javafx.event=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.base/javafx.beans.property=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.base/com.sun.javafx.binding=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.base/com.sun.javafx.event=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/javafx.scene=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/javafx.stage=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/javafx.geometry=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/javafx.animation=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/javafx.scene.input=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/javafx.scene.image=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.prism=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.geom=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.image=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.scene=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.stage=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.perf=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.cursor=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.tk=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.scene.traversal=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.geom.transform=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.scenario.animation=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.scenario.animation.shared=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.scenario.effect=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.sg.prism=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.javafx.application=ALL-UNNAMED</option>
-								<option>--add-opens=javafx.graphics/com.sun.prism.paint=ALL-UNNAMED</option>
-								<option>--add-exports=javafx.controls/com.sun.javafx.scene.control=ALL-UNNAMED</option>
 							</options>
 							<commandlineArgs>${paintera.commandline.args}</commandlineArgs>
 							<includePathExceptionsInClasspath>true</includePathExceptionsInClasspath>
@@ -1066,8 +1006,6 @@
 						<artifactId>jtoolprovider-plugin</artifactId>
 						<version>1.0.34</version>
 						<executions>
-							<!-- This command runs jlink, generating a custom JVM by combining the JavaFX modules bundled in
-							this project with the JDK modules. -->
 							<execution>
 								<id>jlink</id>
 								<phase>package</phase>
@@ -1081,6 +1019,8 @@
 									<addModules>${jvm.modules}</addModules>
 									<output>${project.build.directory}/jvm-image</output>
 									<args>
+										<arg>--module-path</arg>
+										<arg>${java.home}/jmods</arg>
 										<arg>--strip-native-commands</arg>
 										<arg>--no-header-files</arg>
 										<arg>--strip-debug</arg>
