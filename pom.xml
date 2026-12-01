@@ -792,6 +792,9 @@
 						<id>default-cli</id>
 						<configuration>
 							<mainClass>${main-class}</mainClass>
+							<options>
+								<option>-Djavafx.enablePreview=true</option>
+							</options>
 							<commandlineArgs>${paintera.commandline.args}</commandlineArgs>
 							<includePathExceptionsInClasspath>true</includePathExceptionsInClasspath>
 						</configuration>
@@ -801,6 +804,7 @@
 						<configuration>
 							<mainClass>${main-class}</mainClass>
 							<options>
+								<option>-Djavafx.enablePreview=true</option>
 								<option>-Dglass.disableGrab=true</option>
 								<option>-agentlib:jdwp=transport=dt_socket,server=n,address=localhost:5005,suspend=y</option>
 							</options>

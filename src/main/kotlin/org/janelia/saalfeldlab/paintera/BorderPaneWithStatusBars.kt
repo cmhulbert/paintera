@@ -32,6 +32,7 @@ import org.janelia.saalfeldlab.paintera.ui.SlicePositionsPane
 import org.janelia.saalfeldlab.paintera.ui.StatusBar
 import org.janelia.saalfeldlab.paintera.ui.StatusBar.Companion.createPainteraStatusBar
 import org.janelia.saalfeldlab.paintera.ui.ModeSettingsPane
+import org.janelia.saalfeldlab.paintera.ui.PainteraHeaderBar
 import org.janelia.saalfeldlab.paintera.ui.menus.menuBar
 import org.janelia.saalfeldlab.paintera.ui.source.SourceTabs
 import org.janelia.saalfeldlab.paintera.ui.vGrow
@@ -109,6 +110,8 @@ class BorderPaneWithStatusBars(paintera: PainteraMainWindow) {
 	}
 
 
+	internal val headerBar: PainteraHeaderBar? = if (PainteraHeaderBar.isSupported) PainteraHeaderBar() else null
+
 	private val projectDirectory = SimpleObjectProperty<File>(null)
 
 	private val centerPane = let {
@@ -183,7 +186,7 @@ class BorderPaneWithStatusBars(paintera: PainteraMainWindow) {
 
 	}
 
-	val pane = BorderPane(centerPane, null, rightGroup, bottomVBox, null).apply {
+	val pane = BorderPane(centerPane, headerBar?.node, rightGroup, bottomVBox, null).apply {
 		/* Normally, the side bar slides left into the orthoviews, shrinking the orthoviews. That's
 		* fine during normal operation, as the alternative is to resize the window to the right, which either
 		* may not be possible, or may be jarring.
@@ -303,7 +306,7 @@ class BorderPaneWithStatusBars(paintera: PainteraMainWindow) {
 		var removeOld: Subscription? = null
 		return modeProperty.subscribe { mode ->
 			removeOld?.unsubscribe()
-			removeOld = mode.moveMenuBarLocation(menuBar, centerPaneTopGroup, centerPaneTopLeftHBox)
+			removeOld = mode.moveMenuBarLocation(menuBar, centerPaneTopGroup, centerPaneTopLeftHBox, headerBar)
 		}.and { removeOld?.unsubscribe() }
 	}
 
@@ -329,9 +332,11 @@ class BorderPaneWithStatusBars(paintera: PainteraMainWindow) {
 
 		private val LOG = LoggerFactory.getLogger(MethodHandles.lookup().lookupClass())
 
-		private fun MenuBarConfig.Mode.moveMenuBarLocation(menuBar: Node, topGroup: Pane, overlayGroup: Pane): Subscription {
+		private fun MenuBarConfig.Mode.moveMenuBarLocation(menuBar: Node, topGroup: Pane, overlayGroup: Pane, headerBar: PainteraHeaderBar?): Subscription {
 			return when (this) {
-				MenuBarConfig.Mode.OVERLAY -> {
+				MenuBarConfig.Mode.HEADER if headerBar != null -> headerBar.setMenuBar(menuBar)
+
+				MenuBarConfig.Mode.HEADER, MenuBarConfig.Mode.OVERLAY -> {
 					overlayGroup.children += menuBar
 					Subscription { overlayGroup.children -= menuBar }
 				}

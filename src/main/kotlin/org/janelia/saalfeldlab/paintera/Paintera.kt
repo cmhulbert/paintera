@@ -23,6 +23,7 @@ import javafx.scene.control.ButtonType
 import javafx.scene.input.MouseEvent
 import javafx.stage.Modality
 import javafx.stage.Stage
+import javafx.stage.StageStyle
 import javafx.stage.Window
 import javafx.stage.WindowEvent
 import kotlinx.coroutines.CoroutineScope
@@ -98,6 +99,8 @@ class Paintera : Application() {
 		primaryStage.scene = Scene(paintera.pane, -1.0, -1.0)
 		primaryStage.scene.addEventFilter(MouseEvent.ANY, paintera.mouseTracker)
 		registerStylesheets(primaryStage.scene)
+		if (paintera.paneWithStatus.headerBar != null)
+			primaryStage.initStyle(StageStyle.EXTENDED)
 
 		windowPosition?.let { (x, y, width, height, fullscreen) ->
 			/* set the stage, and set the properties to align */
@@ -442,6 +445,7 @@ class Paintera : Application() {
 			"style/graphics.css",
 			"style/ikonli.css",
 			"style/menubar.css",
+			"style/header-bar.css",
 			"style/statusbar.css",
 			"style/toolbar.css",
 			"style/navigation.css",

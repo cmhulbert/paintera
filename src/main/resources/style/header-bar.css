@@ -1,0 +1,20 @@
+.paintera-header-bar {
+    -fx-background-color: -fx-base;
+    -fx-border-color: -fx-box-border;
+    -fx-border-width: 0 0 1px 0;
+}
+
+.paintera-header-bar > .header-bar-leading {
+    -fx-padding: 0 0 0 4px;
+}
+
+.paintera-header-bar .menu-bar {
+    -fx-background-color: transparent;
+    -fx-border-width: 0;
+    -fx-padding: 0;
+}
+
+.paintera-header-bar > .header-bar-title {
+    -fx-text-fill: -fx-mid-text-color;
+    -fx-padding: 0 12px 0 12px;
+}
