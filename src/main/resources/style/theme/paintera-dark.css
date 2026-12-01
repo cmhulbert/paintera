@@ -1,0 +1,100 @@
+.root {
+  -color-dark: #0b0b14;
+  -color-light: #eeeef5;
+
+  -color-base-0: #e8e9f2;
+  -color-base-1: #c9cad8;
+  -color-base-2: #a3a5b8;
+  -color-base-3: #828499;
+  -color-base-4: #63657c;
+  -color-base-5: #4a4c62;
+  -color-base-6: #34364a;
+  -color-base-7: #232435;
+  -color-base-8: #171826;
+  -color-base-9: #0b0b14;
+
+  -color-accent-0: #cce5ff;
+  -color-accent-1: #add6ff;
+  -color-accent-2: #8ec6ff;
+  -color-accent-3: #70b7ff;
+  -color-accent-4: #51a7ff;
+  -color-accent-5: #3298ff;
+  -color-accent-6: #2a81d9;
+  -color-accent-7: #236ab2;
+  -color-accent-8: #1c548c;
+  -color-accent-9: #143d66;
+
+  -color-success-0: #bfffdf;
+  -color-success-1: #99ffcc;
+  -color-success-2: #73ffb9;
+  -color-success-3: #4cffa5;
+  -color-success-4: #26ff92;
+  -color-success-5: #00ff7f;
+  -color-success-6: #00d96c;
+  -color-success-7: #00b259;
+  -color-success-8: #008c46;
+  -color-success-9: #006633;
+
+  -color-warning-0: #fff4cf;
+  -color-warning-1: #ffedb2;
+  -color-warning-2: #ffe695;
+  -color-warning-3: #ffe079;
+  -color-warning-4: #ffd95c;
+  -color-warning-5: #ffd23f;
+  -color-warning-6: #d9b236;
+  -color-warning-7: #b2932c;
+  -color-warning-8: #8c7423;
+  -color-warning-9: #665419;
+
+  -color-danger-0: #ffbfff;
+  -color-danger-1: #ff99ff;
+  -color-danger-2: #ff73ff;
+  -color-danger-3: #ff4cff;
+  -color-danger-4: #ff26ff;
+  -color-danger-5: #ff00ff;
+  -color-danger-6: #d900d9;
+  -color-danger-7: #b200b2;
+  -color-danger-8: #8c008c;
+  -color-danger-9: #660066;
+
+  -color-fg-default: #eeeef5;
+  -color-fg-muted: #c9cad8;
+  -color-fg-subtle: #828499;
+  -color-fg-emphasis: #0b0b14;
+
+  -color-bg-default: #232435;
+  -color-bg-overlay: #232435;
+  -color-bg-subtle: #34364a;
+  -color-bg-inset: #171826;
+
+  -color-border-default: #4a4c62;
+  -color-border-muted: #34364a;
+  -color-border-subtle: #2b2d40;
+
+  -color-shadow-default: #0b0b14;
+
+  -color-neutral-emphasis-plus: #a3a5b8;
+  -color-neutral-emphasis: #828499;
+  -color-neutral-muted: rgba(130, 132, 153, 0.4);
+  -color-neutral-subtle: rgba(163, 165, 184, 0.1);
+
+  -color-accent-fg: #51a7ff;
+  -color-accent-emphasis: #3298ff;
+  -color-accent-muted: rgba(50, 152, 255, 0.4);
+  -color-accent-subtle: rgba(50, 152, 255, 0.1);
+
+  -color-success-fg: #00ff7f;
+  -color-success-emphasis: #00ff7f;
+  -color-success-muted: rgba(0, 255, 127, 0.4);
+  -color-success-subtle: rgba(0, 255, 127, 0.1);
+
+  -color-warning-fg: #ffd23f;
+  -color-warning-emphasis: #ffd23f;
+  -color-warning-muted: rgba(255, 210, 63, 0.4);
+  -color-warning-subtle: rgba(255, 210, 63, 0.1);
+
+  -color-danger-fg: #ff4cff;
+  -color-danger-emphasis: #ff00ff;
+  -color-danger-muted: rgba(255, 0, 255, 0.4);
+  -color-danger-subtle: rgba(255, 0, 255, 0.1);
+}

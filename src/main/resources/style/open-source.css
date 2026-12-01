@@ -32,6 +32,13 @@
     -fx-background-insets: 0, 1;
 }
 
+.coordinate-space-toggle .thumb {
+    -fx-background-color: -fx-text-box-border, -fx-body-color;
+    -fx-background-insets: 0, 1;
+    -fx-background-radius: 1em;
+    -fx-opacity: 1;
+}
+
 /* collapsed combo header cell: plain text, no selection highlight */
 .short-label-cell {
     -fx-background-color: transparent;

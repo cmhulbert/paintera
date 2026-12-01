@@ -1,6 +1,5 @@
 package org.janelia.saalfeldlab.paintera
 
-import atlantafx.base.theme.Dracula
 import atlantafx.base.theme.PrimerDark
 import atlantafx.base.theme.Theme
 import ch.qos.logback.classic.Level
@@ -435,7 +434,7 @@ class Paintera : Application() {
 			SaalFxStyle.registerStylesheets(styleable)
 		}
 
-		val themeProperty: ObjectProperty<Theme> = SimpleObjectProperty(Dracula())
+		val themeProperty: ObjectProperty<Theme> = SimpleObjectProperty(PainteraTheme.DARK)
 
 		private val Theme.isAtlantaFx
 			get() = userAgentStylesheet !in setOf(Application.STYLESHEET_MODENA, Application.STYLESHEET_CASPIAN)

@@ -21,6 +21,7 @@ import javafx.scene.layout.Priority
 import javafx.scene.layout.VBox
 import javafx.stage.Window
 import org.janelia.saalfeldlab.paintera.Paintera
+import org.janelia.saalfeldlab.paintera.PainteraTheme
 import org.janelia.saalfeldlab.paintera.ui.hGrow
 import org.janelia.saalfeldlab.paintera.ui.hvGrow
 import org.janelia.saalfeldlab.paintera.ui.vGrow
@@ -63,6 +64,7 @@ internal class ThemeChange() : HBox() {
                 alignment = Pos.CENTER_RIGHT
                 maxWidth = Double.MAX_VALUE
                 items += listOf(
+                    PainteraTheme.DARK,
                     PrimerDark(),
                     PrimerLight(),
                     CupertinoDark(),
