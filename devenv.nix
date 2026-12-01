@@ -5,9 +5,7 @@
 
   languages.java = {
     enable = true;
-    jdk.package = pkgs.zulu25.override {
-      enableJavaFX = true;
-    };
+    jdk.package = pkgs.zulu25;
     maven.enable = true;
     lsp.enable = false;
   };
